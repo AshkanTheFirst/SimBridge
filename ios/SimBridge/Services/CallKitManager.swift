@@ -1,0 +1,158 @@
+import CallKit
+import Foundation
+
+public final class CallKitManager: NSObject {
+    private let provider: CXProvider
+    private let callController = CXCallController()
+    private let stateQueue = DispatchQueue(label: "com.simbridge.ios.callkit")
+
+    private var activeCallUUID: UUID?
+    private var activeNumber: String?
+    private var isAnsweredLocally = false
+
+    public var onRejectRequested: (() -> Void)?
+    public var onCallAnswered: ((String) -> Void)?
+    public var onCallEnded: (() -> Void)?
+
+    public override init() {
+        let config = CXProviderConfiguration()
+        config.supportsVideo = false
+        config.maximumCallGroups = 1
+        config.maximumCallsPerCallGroup = 1
+        config.supportedHandleTypes = [.phoneNumber]
+        config.includesCallsInRecents = true
+
+        self.provider = CXProvider(configuration: config)
+        super.init()
+        self.provider.setDelegate(self, queue: nil)
+    }
+
+    deinit {
+        provider.invalidate()
+    }
+
+    public func handleRemoteCallEvent(_ event: CallEvent) {
+        stateQueue.async {
+            switch event.state {
+            case "ringing":
+                self.reportIncomingCallInternal(number: event.number, displayName: event.name)
+            case "offhook":
+                if let uuid = self.activeCallUUID, !self.isAnsweredLocally {
+                    self.provider.reportCall(with: uuid, endedAt: Date(), reason: .answeredElsewhere)
+                    self.clearActiveCall()
+                }
+            case "missed":
+                if let uuid = self.activeCallUUID {
+                    self.provider.reportCall(with: uuid, endedAt: Date(), reason: .unanswered)
+                    self.clearActiveCall()
+                }
+            case "idle":
+                if let uuid = self.activeCallUUID {
+                    self.provider.reportCall(with: uuid, endedAt: Date(), reason: .remoteEnded)
+                    self.clearActiveCall()
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    public func simulateIncomingCall(number: String = "+989120000000", displayName: String = "تست SimBridge") {
+        stateQueue.async {
+            self.reportIncomingCallInternal(number: number, displayName: displayName)
+        }
+    }
+
+    public func endActiveCallLocally() {
+        stateQueue.async {
+            guard let uuid = self.activeCallUUID else { return }
+            let action = CXEndCallAction(call: uuid)
+            let tx = CXTransaction(action: action)
+            self.callController.request(tx) { _ in }
+        }
+    }
+
+    private func reportIncomingCallInternal(number: String, displayName: String?) {
+        if let existingUUID = activeCallUUID {
+            if activeNumber == number {
+                return
+            }
+            provider.reportCall(with: existingUUID, endedAt: Date(), reason: .remoteEnded)
+            clearActiveCall()
+        }
+
+        let uuid = UUID()
+        let update = CXCallUpdate()
+        let cleanNumber = number.isEmpty ? "Unknown" : number
+        update.remoteHandle = CXHandle(type: .phoneNumber, value: cleanNumber)
+        update.localizedCallerName = (displayName?.isEmpty == false) ? displayName : cleanNumber
+        update.hasVideo = false
+        update.supportsHolding = false
+        update.supportsGrouping = false
+        update.supportsUngrouping = false
+        update.supportsDTMF = false
+
+        activeCallUUID = uuid
+        activeNumber = cleanNumber
+        isAnsweredLocally = false
+
+        provider.reportNewIncomingCall(with: uuid, update: update) { error in
+            if error != nil {
+                self.stateQueue.async {
+                    if self.activeCallUUID == uuid {
+                        self.clearActiveCall()
+                    }
+                }
+            }
+        }
+    }
+
+    private func clearActiveCall() {
+        activeCallUUID = nil
+        activeNumber = nil
+        isAnsweredLocally = false
+        DispatchQueue.main.async {
+            self.onCallEnded?()
+        }
+    }
+}
+
+extension CallKitManager: CXProviderDelegate {
+    public func providerDidReset(_ provider: CXProvider) {
+        stateQueue.async {
+            self.clearActiveCall()
+        }
+    }
+
+    public func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
+        stateQueue.async {
+            guard self.activeCallUUID == action.callUUID else {
+                action.fail()
+                return
+            }
+            self.isAnsweredLocally = true
+            let number = self.activeNumber ?? ""
+            DispatchQueue.main.async {
+                self.onCallAnswered?(number)
+            }
+            action.fulfill()
+        }
+    }
+
+    public func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
+        stateQueue.async {
+            guard self.activeCallUUID == action.callUUID else {
+                action.fulfill()
+                return
+            }
+            let shouldRejectOnAndroid = !self.isAnsweredLocally
+            self.clearActiveCall()
+            if shouldRejectOnAndroid {
+                DispatchQueue.main.async {
+                    self.onRejectRequested?()
+                }
+            }
+            action.fulfill()
+        }
+    }
+}

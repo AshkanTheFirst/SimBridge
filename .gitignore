@@ -1,0 +1,15 @@
+# macOS / Xcode
+.DS_Store
+ios/SimBridge.xcodeproj/
+ios/build/
+*.ipa
+*.xcarchive
+*.xcuserdatad
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.aab

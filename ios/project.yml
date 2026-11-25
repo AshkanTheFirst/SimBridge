@@ -1,0 +1,62 @@
+name: SimBridge
+options:
+  bundleIdPrefix: com.simbridge
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    PRODUCT_NAME: SimBridge
+    TARGETED_DEVICE_FAMILY: "1"
+    SUPPORTS_MACCATALYST: NO
+
+targets:
+  SimBridge:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: SimBridge
+        excludes:
+          - "**/*.md"
+    info:
+      path: SimBridge/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.simbridge.ios
+        INFOPLIST_FILE: SimBridge/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        CODE_SIGN_STYLE: Automatic
+        ENABLE_PREVIEWS: YES
+
+  SimBridgeTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: SimBridgeTests
+    dependencies:
+      - target: SimBridge
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.simbridge.ios.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/SimBridge.app/$(BUNDLE_EXECUTABLE_PATH)"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+
+schemes:
+  SimBridge:
+    build:
+      targets:
+        SimBridge: all
+        SimBridgeTests: [test]
+    test:
+      targets:
+        - SimBridgeTests

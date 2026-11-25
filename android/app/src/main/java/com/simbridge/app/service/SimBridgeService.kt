@@ -1,0 +1,327 @@
+package com.simbridge.app.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.simbridge.app.ble.BleGattServerManager
+import com.simbridge.app.crypto.PairingStore
+import com.simbridge.app.telephony.TelephonyHelper
+import com.simbridge.app.ui.MainActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.UUID
+
+data class BridgeUiState(
+    val isRunning: Boolean = false,
+    val isConnected: Boolean = false,
+    val isEncrypted: Boolean = false,
+    val peerAddress: String? = null,
+    val mtu: Int = 23,
+    val pairingUri: String = "",
+    val lastEvent: String = "آماده راه‌اندازی"
+)
+
+class SimBridgeService : Service() {
+
+    companion object {
+        private const val CHANNEL_ID = "simbridge_fg_channel"
+        private const val NOTIF_ID = 1001
+
+        private const val ACTION_START = "com.simbridge.START"
+        private const val ACTION_STOP = "com.simbridge.STOP"
+        private const val ACTION_INCOMING_SMS = "com.simbridge.INCOMING_SMS"
+        private const val ACTION_CALL_EVENT = "com.simbridge.CALL_EVENT"
+        private const val ACTION_REGENERATE_PAIRING = "com.simbridge.REGENERATE_PAIRING"
+
+        private val _state = MutableStateFlow(BridgeUiState())
+        val state: StateFlow<BridgeUiState> = _state.asStateFlow()
+
+        fun start(context: Context) {
+            val i = Intent(context, SimBridgeService::class.java).setAction(ACTION_START)
+            ContextCompat.startForegroundService(context, i)
+        }
+
+        fun stop(context: Context) {
+            val i = Intent(context, SimBridgeService::class.java).setAction(ACTION_STOP)
+            context.startService(i)
+        }
+
+        fun regeneratePairing(context: Context) {
+            val i = Intent(context, SimBridgeService::class.java).setAction(ACTION_REGENERATE_PAIRING)
+            ContextCompat.startForegroundService(context, i)
+        }
+
+        fun notifyIncomingSms(
+            context: Context,
+            address: String,
+            body: String,
+            timestamp: Long,
+            simSlot: Int
+        ) {
+            val i = Intent(context, SimBridgeService::class.java).apply {
+                action = ACTION_INCOMING_SMS
+                putExtra("address", address)
+                putExtra("body", body)
+                putExtra("timestamp", timestamp)
+                putExtra("simSlot", simSlot)
+            }
+            ContextCompat.startForegroundService(context, i)
+        }
+
+        fun notifyCallEvent(context: Context, event: String, number: String) {
+            val i = Intent(context, SimBridgeService::class.java).apply {
+                action = ACTION_CALL_EVENT
+                putExtra("event", event)
+                putExtra("number", number)
+            }
+            ContextCompat.startForegroundService(context, i)
+        }
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private lateinit var pairingStore: PairingStore
+    private lateinit var telephony: TelephonyHelper
+    private lateinit var bleServer: BleGattServerManager
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+        pairingStore = PairingStore(applicationContext)
+        telephony = TelephonyHelper(applicationContext)
+        bleServer = BleGattServerManager(
+            context = applicationContext,
+            pskProvider = { pairingStore.getOrCreateIdentity().second },
+            onConnectionStateChanged = { connected, encrypted, addr, mtu ->
+                _state.value = _state.value.copy(
+                    isConnected = connected,
+                    isEncrypted = encrypted,
+                    peerAddress = addr,
+                    mtu = mtu,
+                    lastEvent = when {
+                        encrypted -> "متصل و رمزنگاری‌شده (MTU=$mtu)"
+                        connected -> "در حال احراز هویت..."
+                        else -> "در انتظار اتصال آیفون..."
+                    }
+                )
+                updateNotification()
+                if (encrypted) {
+                    scope.launch {
+                        delay(150)
+                        bleServer.sendEncryptedJson(telephony.buildStatusJson())
+                    }
+                }
+            },
+            onEncryptedCommand = { cmd ->
+                scope.launch { handleCommand(cmd) }
+            }
+        )
+        _state.value = _state.value.copy(pairingUri = pairingStore.buildPairingUri())
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startForeground(NOTIF_ID, buildNotification())
+        ensureBleRunning()
+
+        when (intent?.action) {
+            ACTION_STOP -> {
+                bleServer.stop()
+                _state.value = _state.value.copy(
+                    isRunning = false,
+                    isConnected = false,
+                    isEncrypted = false,
+                    lastEvent = "سرویس متوقف شد"
+                )
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_REGENERATE_PAIRING -> {
+                pairingStore.regenerateIdentity()
+                bleServer.stop()
+                ensureBleRunning()
+                _state.value = _state.value.copy(
+                    pairingUri = pairingStore.buildPairingUri(),
+                    isConnected = false,
+                    isEncrypted = false,
+                    lastEvent = "کلید جفت‌سازی جدید ساخته شد"
+                )
+                updateNotification()
+            }
+            ACTION_INCOMING_SMS -> {
+                val addr = intent.getStringExtra("address").orEmpty()
+                val body = intent.getStringExtra("body").orEmpty()
+                val ts = intent.getLongExtra("timestamp", System.currentTimeMillis())
+                val slot = intent.getIntExtra("simSlot", 0)
+                val name = telephony.resolveContactName(addr)
+                val json = JSONObject()
+                    .put("type", "sms_received")
+                    .put("id", UUID.randomUUID().toString())
+                    .put("address", addr)
+                    .put("body", body)
+                    .put("timestamp", ts)
+                    .put("isOutgoing", false)
+                    .put("simSlot", slot)
+                    .put("contactName", name ?: JSONObject.NULL)
+                bleServer.sendEncryptedJson(json)
+                _state.value = _state.value.copy(lastEvent = "پیامک جدید از ${name ?: addr}")
+            }
+            ACTION_CALL_EVENT -> {
+                val ev = intent.getStringExtra("event").orEmpty()
+                val num = intent.getStringExtra("number").orEmpty()
+                val name = telephony.resolveContactName(num)
+                val json = JSONObject()
+                    .put("type", "call_event")
+                    .put("state", ev)
+                    .put("number", num)
+                    .put("name", name ?: JSONObject.NULL)
+                    .put("simSlot", 0)
+                    .put("timestamp", System.currentTimeMillis())
+                bleServer.sendEncryptedJson(json)
+                _state.value = _state.value.copy(lastEvent = "وضعیت تماس ($ev): ${name ?: num}")
+            }
+        }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        bleServer.stop()
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun ensureBleRunning() {
+        if (!_state.value.isRunning) {
+            val started = bleServer.start()
+            _state.value = _state.value.copy(
+                isRunning = started,
+                pairingUri = pairingStore.buildPairingUri(),
+                lastEvent = if (started) "در انتظار اتصال آیفون..." else "بلوتوث خاموش است یا مجوز ندارد"
+            )
+            updateNotification()
+        }
+    }
+
+    private suspend fun handleCommand(cmd: JSONObject) {
+        when (cmd.optString("type")) {
+            "ping" -> {
+                bleServer.sendEncryptedJson(telephony.buildStatusJson())
+            }
+            "sync_all" -> {
+                bleServer.sendEncryptedJson(telephony.buildStatusJson())
+                sendBatched("sms_history", telephony.readRecentSms(cmd.optInt("smsLimit", 80)), 15)
+                sendBatched("contacts_sync", telephony.readContacts(500), 25)
+                sendBatched("call_log_sync", telephony.readCallLogs(cmd.optInt("callLimit", 50)), 20)
+                _state.value = _state.value.copy(lastEvent = "همگام‌سازی کامل با آیفون انجام شد")
+            }
+            "send_sms" -> {
+                val reqId = cmd.optString("reqId")
+                val addr = cmd.optString("address")
+                val body = cmd.optString("body")
+                val slot = cmd.optInt("simSlot", 0)
+                val res = telephony.sendSms(addr, body, slot)
+                val ack = JSONObject()
+                    .put("type", "sms_sent_ack")
+                    .put("reqId", reqId)
+                    .put("ok", res.isSuccess)
+                    .put("error", res.exceptionOrNull()?.localizedMessage ?: JSONObject.NULL)
+                bleServer.sendEncryptedJson(ack)
+                _state.value = _state.value.copy(
+                    lastEvent = if (res.isSuccess) "پیامک به $addr ارسال شد" else "خطا در ارسال پیامک"
+                )
+            }
+            "reject_call" -> {
+                val ok = telephony.rejectIncomingCall()
+                _state.value = _state.value.copy(
+                    lastEvent = if (ok) "تماس ورودی از روی آیفون رد شد" else "رد تماس پشتیبانی نشد"
+                )
+            }
+        }
+    }
+
+    private suspend fun sendBatched(type: String, items: List<JSONObject>, batchSize: Int) {
+        if (items.isEmpty()) {
+            bleServer.sendEncryptedJson(
+                JSONObject().put("type", type).put("items", JSONArray()).put("done", true)
+            )
+            return
+        }
+        val chunks = items.chunked(batchSize)
+        chunks.forEachIndexed { idx, batch ->
+            val arr = JSONArray()
+            batch.forEach { arr.put(it) }
+            bleServer.sendEncryptedJson(
+                JSONObject()
+                    .put("type", type)
+                    .put("items", arr)
+                    .put("done", idx == chunks.lastIndex)
+            )
+            delay(80)
+        }
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "SimBridge Service",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "ارتباط بلوتوث رمزنگاری‌شده با آیفون"
+            }
+            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        }
+    }
+
+    private fun updateNotification() {
+        getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification())
+    }
+
+    private fun buildNotification(): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, SimBridgeService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val s = _state.value
+        val title = when {
+            s.isEncrypted -> "SimBridge متصل به آیفون (E2EE)"
+            s.isConnected -> "SimBridge در حال احراز هویت..."
+            s.isRunning -> "SimBridge آماده اتصال بلوتوث"
+            else -> "SimBridge متوقف"
+        }
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setContentTitle(title)
+            .setContentText(s.lastEvent)
+            .setContentIntent(openIntent)
+            .setOngoing(true)
+            .addAction(0, "توقف", stopIntent)
+            .build()
+    }
+}
