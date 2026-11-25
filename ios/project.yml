@@ -46,6 +46,7 @@ targets:
       - target: SimBridge
     settings:
       base:
+        PRODUCT_NAME: SimBridgeTests
         PRODUCT_BUNDLE_IDENTIFIER: com.simbridge.ios.tests
         GENERATE_INFOPLIST_FILE: YES
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/SimBridge.app/SimBridge"
