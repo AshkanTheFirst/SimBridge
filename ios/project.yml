@@ -48,7 +48,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.simbridge.ios.tests
         GENERATE_INFOPLIST_FILE: YES
-        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/SimBridge.app/$(BUNDLE_EXECUTABLE_PATH)"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/SimBridge.app/SimBridge"
         BUNDLE_LOADER: "$(TEST_HOST)"
 
 schemes:
