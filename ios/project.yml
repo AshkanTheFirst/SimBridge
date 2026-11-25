@@ -25,10 +25,10 @@ targets:
       - path: SimBridge
         excludes:
           - "**/*.md"
-    info:
-      path: SimBridge/Info.plist
     settings:
       base:
+        GENERATE_INFOPLIST_FILE: NO
+        PRODUCT_NAME: SimBridge
         PRODUCT_BUNDLE_IDENTIFIER: com.simbridge.ios
         INFOPLIST_FILE: SimBridge/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

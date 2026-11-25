@@ -55,13 +55,19 @@ public final class BleCentralManager: NSObject {
 
     public override init() {
         super.init()
+        var options: [String: Any] = [
+            CBCentralManagerOptionShowPowerAlertKey: true
+        ]
+        #if !targetEnvironment(simulator)
+        if let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String],
+           modes.contains("bluetooth-central") {
+            options[CBCentralManagerOptionRestoreIdentifierKey] = Self.restoreIdentifier
+        }
+        #endif
         self.centralManager = CBCentralManager(
             delegate: self,
             queue: bleQueue,
-            options: [
-                CBCentralManagerOptionShowPowerAlertKey: true,
-                CBCentralManagerOptionRestoreIdentifierKey: Self.restoreIdentifier
-            ]
+            options: options
         )
     }
 
