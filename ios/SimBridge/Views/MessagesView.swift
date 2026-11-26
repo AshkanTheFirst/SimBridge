@@ -7,6 +7,7 @@ struct MessagesView: View {
     @State private var searchText = ""
     @State private var showCompose = false
     @State private var composeAddress = ""
+    @State private var copiedOtpId: String?
 
     private var filteredThreads: [SmsThread] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -36,27 +37,52 @@ struct MessagesView: View {
                         }
                     }
                 } else {
-                    List(filteredThreads) { thread in
-                        NavigationLink {
-                            ConversationDetailView(thread: thread)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 4) {
+                    List {
+                        if let otpMsg = coordinator.latestOtpMessage, let otp = otpMsg.extractedOtp {
+                            Section {
                                 HStack {
-                                    Text(thread.displayName)
-                                        .font(.headline)
-                                    Spacer()
-                                    if let date = thread.latestMessage?.date {
-                                        Text(date, style: .time)
-                                            .font(.caption2)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text("کد تایید از \(otpMsg.displayName)")
+                                            .font(.caption)
                                             .foregroundStyle(.secondary)
+                                        Text(otp)
+                                            .font(.title2.bold().monospacedDigit())
                                     }
+                                    Spacer()
+                                    Button {
+                                        UIPasteboard.general.string = otp
+                                        copiedOtpId = otpMsg.id
+                                    } label: {
+                                        Label(copiedOtpId == otpMsg.id ? "کپی شد" : "کپی کد", systemImage: "doc.on.doc")
+                                    }
+                                    .buttonStyle(.borderedProminent)
                                 }
-                                Text(thread.latestMessage?.body ?? "")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
+                                .padding(.vertical, 4)
                             }
-                            .padding(.vertical, 2)
+                        }
+
+                        ForEach(filteredThreads) { thread in
+                            NavigationLink {
+                                ConversationDetailView(thread: thread)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text(thread.displayName)
+                                            .font(.headline)
+                                        Spacer()
+                                        if let date = thread.latestMessage?.date {
+                                            Text(date, style: .time)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Text(thread.latestMessage?.body ?? "")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                }
+                                .padding(.vertical, 2)
+                            }
                         }
                     }
                     .searchable(text: $searchText, prompt: "جستجو در پیامک‌ها")
@@ -164,6 +190,12 @@ struct ConversationDetailView: View {
                 HStack(spacing: 6) {
                     Text("SIM \(msg.simSlot + 1)")
                     Text(msg.date, style: .time)
+                    if let otp = msg.extractedOtp {
+                        Button("کپی \(otp)") {
+                            UIPasteboard.general.string = otp
+                        }
+                        .font(.caption2.bold())
+                    }
                 }
                 .font(.caption2)
                 .foregroundStyle(msg.isOutgoing ? Color.white.opacity(0.8) : Color.secondary)

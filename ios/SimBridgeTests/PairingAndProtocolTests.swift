@@ -58,4 +58,10 @@ final class PairingAndProtocolTests: XCTestCase {
             XCTFail("Expected .smsSentAck")
         }
     }
+
+    func testOtpExtractionPersianAndEnglish() {
+        XCTAssertEqual(OTPExtractor.extract(from: "بانک ملت: رمز پویا ۴۸۲۹۱۵ جهت خرید اینترنتی"), "482915")
+        XCTAssertEqual(OTPExtractor.extract(from: "Your verification code is 739201"), "739201")
+        XCTAssertNil(OTPExtractor.extract(from: "سلام ساعت ۵ میام پیشت"))
+    }
 }

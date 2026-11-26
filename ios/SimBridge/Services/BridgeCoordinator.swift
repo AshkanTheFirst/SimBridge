@@ -1,4 +1,6 @@
 import Foundation
+import SwiftUI
+import UIKit
 import UserNotifications
 
 public struct SmsThread: Identifiable, Equatable {
@@ -20,6 +22,8 @@ public struct ActiveCallBanner: Equatable {
 
 @MainActor
 public final class BridgeCoordinator: ObservableObject {
+    public static weak var shared: BridgeCoordinator?
+
     @Published public private(set) var identity: PairingIdentity?
     @Published public private(set) var connectionState: BleConnectionState = .idle
     @Published public private(set) var bridgeStatus: BridgeStatus?
@@ -32,6 +36,7 @@ public final class BridgeCoordinator: ObservableObject {
     @Published public private(set) var lastSmsAck: SmsSentAck?
     @Published public var pairingError: String?
     @Published public private(set) var notificationStatus: UNAuthorizationStatus = .notDetermined
+    @AppStorage("autoCopyOtp") public var autoCopyOtp: Bool = true
 
     private let keychain: PairingKeychainStore
     private let bleManager: BleCentralManager
@@ -51,6 +56,7 @@ public final class BridgeCoordinator: ObservableObject {
         self.bleManager = bleManager
         self.callKitManager = callKitManager
         self.identity = keychain.load()
+        Self.shared = self
 
         wireCallbacks()
         refreshNotificationStatus()
@@ -63,6 +69,14 @@ public final class BridgeCoordinator: ObservableObject {
         if let identity {
             bleManager.configure(identity: identity, autoConnect: true)
         }
+    }
+
+    public var latestOtpMessage: SmsMessageItem? {
+        let cutoff = Int64((Date().timeIntervalSince1970 - 600) * 1000)
+        return messages
+            .filter { $0.timestamp >= cutoff && $0.extractedOtp != nil }
+            .sorted { $0.timestamp > $1.timestamp }
+            .first
     }
 
     public var groupedThreads: [SmsThread] {
@@ -267,6 +281,29 @@ public final class BridgeCoordinator: ObservableObject {
         callKitManager.onIncomingCallFallback = { number, displayName in
             NotificationService.shared.postIncomingCallNotification(number: number, name: displayName)
         }
+
+        NotificationService.shared.onQuickReply = { [weak self] address, body, simSlot in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard self.connectionState.isEncrypted else {
+                    self.appendLog("Quick reply failed: Android not connected.")
+                    return
+                }
+                self.sendSms(to: address, body: body, simSlot: simSlot)
+            }
+        }
+
+        NotificationService.shared.onRejectCall = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.rejectIncomingCall()
+            }
+        }
+
+        NotificationService.shared.onOtpCopied = { [weak self] otp in
+            Task { @MainActor [weak self] in
+                self?.appendLog("OTP copied from notification: \(otp)")
+            }
+        }
     }
 
     private func handleIncomingMessage(_ message: IncomingBridgeMessage) {
@@ -277,6 +314,10 @@ public final class BridgeCoordinator: ObservableObject {
         case .smsReceived(let sms):
             if !messages.contains(where: { $0.id == sms.id }) {
                 messages.append(sms)
+            }
+            if autoCopyOtp, let otp = sms.extractedOtp {
+                UIPasteboard.general.string = otp
+                appendLog("Auto-copied OTP: \(otp)")
             }
             NotificationService.shared.postIncomingSmsNotification(sms)
             appendLog("New SMS from \(sms.displayName)")

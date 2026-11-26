@@ -39,6 +39,55 @@ public struct SmsMessageItem: Codable, Equatable, Identifiable {
         }
         return address
     }
+
+    public var extractedOtp: String? {
+        guard !isOutgoing else { return nil }
+        return OTPExtractor.extract(from: body)
+    }
+}
+
+public enum OTPExtractor {
+    private static let keywords = [
+        "رمز", "کد", "تایید", "تأیید", "پویا", "یکبار", "یک‌بار", "بانک", "ورود",
+        "code", "otp", "pin", "verification", "verify", "passcode", "auth"
+    ]
+
+    public static func extract(from text: String) -> String? {
+        let normalized = normalizeDigits(text)
+        let lower = normalized.lowercased()
+        guard keywords.contains(where: { lower.contains($0) }) else {
+            return nil
+        }
+        let pattern = #"(?<!\d)(\d{4,8})(?!\d)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let range = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
+        guard let match = regex.firstMatch(in: normalized, range: range),
+              let swiftRange = Range(match.range(at: 1), in: normalized) else {
+            return nil
+        }
+        return String(normalized[swiftRange])
+    }
+
+    public static func normalizeDigits(_ input: String) -> String {
+        var out = String()
+        out.reserveCapacity(input.count)
+        for ch in input {
+            switch ch {
+            case "۰", "٠": out.append("0")
+            case "۱", "١": out.append("1")
+            case "۲", "٢": out.append("2")
+            case "۳", "٣": out.append("3")
+            case "۴", "٤": out.append("4")
+            case "۵", "٥": out.append("5")
+            case "۶", "٦": out.append("6")
+            case "۷", "٧": out.append("7")
+            case "۸", "٨": out.append("8")
+            case "۹", "٩": out.append("9")
+            default: out.append(ch)
+            }
+        }
+        return out
+    }
 }
 
 public struct ContactItem: Codable, Equatable, Identifiable {

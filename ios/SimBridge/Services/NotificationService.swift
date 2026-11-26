@@ -1,12 +1,65 @@
 import Foundation
+import UIKit
 import UserNotifications
 
 public final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
     public static let shared = NotificationService()
 
+    public static let smsCategoryId = "SIMBRIDGE_SMS"
+    public static let otpCategoryId = "SIMBRIDGE_OTP"
+    public static let callCategoryId = "SIMBRIDGE_CALL"
+
+    public static let replyActionId = "REPLY_SMS"
+    public static let copyOtpActionId = "COPY_OTP"
+    public static let rejectCallActionId = "REJECT_CALL"
+
+    public var onQuickReply: ((_ address: String, _ body: String, _ simSlot: Int) -> Void)?
+    public var onRejectCall: (() -> Void)?
+    public var onOtpCopied: ((_ otp: String) -> Void)?
+
     private override init() {
         super.init()
-        UNUserNotificationCenter.current().delegate = self
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        registerCategories(on: center)
+    }
+
+    private func registerCategories(on center: UNUserNotificationCenter) {
+        let replyAction = UNTextInputNotificationAction(
+            identifier: Self.replyActionId,
+            title: "پاسخ سریع",
+            options: [],
+            textInputButtonTitle: "ارسال",
+            textInputPlaceholder: "متن پیامک..."
+        )
+        let copyOtpAction = UNNotificationAction(
+            identifier: Self.copyOtpActionId,
+            title: "کپی کد",
+            options: []
+        )
+        let rejectCallAction = UNNotificationAction(
+            identifier: Self.rejectCallActionId,
+            title: "رد تماس",
+            options: [.destructive]
+        )
+
+        let smsCategory = UNNotificationCategory(
+            identifier: Self.smsCategoryId,
+            actions: [replyAction],
+            intentIdentifiers: []
+        )
+        let otpCategory = UNNotificationCategory(
+            identifier: Self.otpCategoryId,
+            actions: [copyOtpAction, replyAction],
+            intentIdentifiers: []
+        )
+        let callCategory = UNNotificationCategory(
+            identifier: Self.callCategoryId,
+            actions: [rejectCallAction],
+            intentIdentifiers: []
+        )
+
+        center.setNotificationCategories([smsCategory, otpCategory, callCategory])
     }
 
     public func userNotificationCenter(
@@ -15,6 +68,44 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
         completionHandler([.banner, .sound, .list])
+    }
+
+    public func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let info = response.notification.request.content.userInfo
+        switch response.actionIdentifier {
+        case Self.replyActionId:
+            if let textResp = response as? UNTextInputNotificationResponse,
+               let address = info["address"] as? String {
+                let text = textResp.userText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let slot = info["simSlot"] as? Int ?? 0
+                if !text.isEmpty {
+                    DispatchQueue.main.async {
+                        self.onQuickReply?(address, text, slot)
+                    }
+                }
+            }
+
+        case Self.copyOtpActionId:
+            if let otp = info["otp"] as? String, !otp.isEmpty {
+                DispatchQueue.main.async {
+                    UIPasteboard.general.string = otp
+                    self.onOtpCopied?(otp)
+                }
+            }
+
+        case Self.rejectCallActionId:
+            DispatchQueue.main.async {
+                self.onRejectCall?()
+            }
+
+        default:
+            break
+        }
+        completionHandler()
     }
 
     public func requestAuthorization(completion: ((Bool) -> Void)? = nil) {
@@ -36,10 +127,23 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
 
     public func postIncomingSmsNotification(_ sms: SmsMessageItem) {
         let content = UNMutableNotificationContent()
-        content.title = "پیامک از \(sms.displayName)"
+        let otp = sms.extractedOtp
+        if let otp {
+            content.title = "کد تایید: \(otp) — \(sms.displayName)"
+            content.categoryIdentifier = Self.otpCategoryId
+        } else {
+            content.title = "پیامک از \(sms.displayName)"
+            content.categoryIdentifier = Self.smsCategoryId
+        }
+        content.subtitle = "سیم‌کارت \(sms.simSlot + 1)"
         content.body = sms.body
         content.sound = .default
         content.threadIdentifier = PhoneNormalizer.suffixKey(sms.address)
+        content.userInfo = [
+            "address": sms.address,
+            "simSlot": sms.simSlot,
+            "otp": otp ?? ""
+        ]
 
         let request = UNNotificationRequest(
             identifier: "sms-\(sms.id)",
@@ -54,6 +158,7 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
         content.title = "تماس ورودی"
         content.body = (name?.isEmpty == false) ? "\(name!) (\(number))" : number
         content.sound = .default
+        content.categoryIdentifier = Self.callCategoryId
 
         let request = UNNotificationRequest(
             identifier: "incoming-call-active",
