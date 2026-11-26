@@ -49,6 +49,7 @@ public final class BridgeCoordinator: ObservableObject {
     @Published public private(set) var unreadMessageIds: Set<String> = []
     @Published public private(set) var audioCapabilities: AudioCapabilitiesInfo?
     @Published public private(set) var isAudioStreaming: Bool = false
+    @Published public private(set) var isSpeakerOn: Bool = false
     @Published public private(set) var isLiveActivityActive: Bool = false
     @AppStorage("autoCopyOtp") public var autoCopyOtp: Bool = true
 
@@ -83,10 +84,11 @@ public final class BridgeCoordinator: ObservableObject {
         Self.shared = self
 
         let cached = cacheStore.load()
-        self.messages = cached.messages
+        self.messages = []
         self.contacts = cached.contacts
         self.callLogs = cached.callLogs
         self.unreadMessageIds = cached.unreadMessageIds
+        self.mergeSyncedMessages(cached.messages)
         self.isLiveActivityActive = liveActivityManager.isRunning
 
         wireCallbacks()
@@ -556,7 +558,7 @@ public final class BridgeCoordinator: ObservableObject {
             refreshLiveActivityIfRunning()
 
         case .smsReceived(let sms):
-            if !messages.contains(where: { $0.id == sms.id }) {
+            if !messages.contains(where: { $0.id == sms.id || isSameLogicalSms($0, sms) }) {
                 messages.append(sms)
                 if !sms.isOutgoing {
                     unreadMessageIds.insert(sms.id)
@@ -698,13 +700,40 @@ public final class BridgeCoordinator: ObservableObject {
         isAudioStreaming = true
     }
 
+    public func toggleSpeaker() {
+        let next = !isSpeakerOn
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.overrideOutputAudioPort(next ? .speaker : .none)
+            isSpeakerOn = next
+        } catch {
+            appendLog("Speaker switch failed: \(error.localizedDescription)")
+        }
+    }
+
     private func activateDirectAudioSessionIfNeeded() {
         let session = AVAudioSession.sharedInstance()
+        if session.recordPermission == .undetermined {
+            session.requestRecordPermission { [weak self] granted in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if granted {
+                        self.activateDirectAudioSessionIfNeeded()
+                    } else {
+                        self.appendLog("Microphone permission denied on iPhone.")
+                    }
+                }
+            }
+            return
+        }
         do {
             try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP])
             try session.setPreferredSampleRate(16000)
             try session.setPreferredIOBufferDuration(0.02)
             try session.setActive(true)
+            if isSpeakerOn {
+                try? session.overrideOutputAudioPort(.speaker)
+            }
             usingDirectAudioSession = true
             isAudioSessionActive = true
             if let ready = pendingAudioReady, !isAudioStreaming {
@@ -721,6 +750,7 @@ public final class BridgeCoordinator: ObservableObject {
         isAudioStreaming = false
         isAudioSessionActive = false
         usingDirectAudioSession = false
+        isSpeakerOn = false
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
@@ -763,10 +793,47 @@ public final class BridgeCoordinator: ObservableObject {
     }
 
     private func mergeSyncedMessages(_ synced: [SmsMessageItem]) {
-        var byId: [String: SmsMessageItem] = [:]
-        for item in messages { byId[item.id] = item }
-        for item in synced { byId[item.id] = item }
-        messages = byId.values.sorted { $0.timestamp < $1.timestamp }
+        var list = messages
+        var unreadChanged = false
+
+        for item in synced {
+            if let idx = list.firstIndex(where: { $0.id == item.id }) {
+                list[idx] = item
+                continue
+            }
+            // Replace temporary local UUID draft or sms_received event with canonical Android _id row
+            if let dupIdx = list.firstIndex(where: {
+                !$0.id.allSatisfy(\.isNumber) && isSameLogicalSms($0, item)
+            }) {
+                let oldId = list[dupIdx].id
+                if unreadMessageIds.remove(oldId) != nil {
+                    unreadMessageIds.insert(item.id)
+                    unreadChanged = true
+                }
+                list[dupIdx] = item
+                continue
+            }
+            if !item.id.allSatisfy(\.isNumber),
+               list.contains(where: { isSameLogicalSms($0, item) }) {
+                continue
+            }
+            list.append(item)
+        }
+
+        if unreadChanged {
+            applyAppBadgeCount()
+        }
+        messages = list.sorted { $0.timestamp < $1.timestamp }
+    }
+
+    private func isSameLogicalSms(_ a: SmsMessageItem, _ b: SmsMessageItem) -> Bool {
+        guard a.isOutgoing == b.isOutgoing, a.body == b.body else { return false }
+        let keyA = PhoneNormalizer.suffixKey(a.address)
+        let keyB = PhoneNormalizer.suffixKey(b.address)
+        let samePeer = (!keyA.isEmpty && keyA == keyB) ||
+            a.address.caseInsensitiveCompare(b.address) == .orderedSame
+        guard samePeer else { return false }
+        return abs(a.timestamp - b.timestamp) <= 120_000
     }
 
     private func mergeSyncedCallLogs(_ synced: [CallLogItem]) {

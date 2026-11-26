@@ -21,6 +21,8 @@ public final class AudioBridgeClient {
     private var playerNode: AVAudioPlayerNode?
     private var playbackFormat: AVAudioFormat?
     private var isRunning = false
+    private var loggedFirstUplink = false
+    private var loggedFirstDownlink = false
 
     public var onLog: ((String) -> Void)?
 
@@ -40,6 +42,8 @@ public final class AudioBridgeClient {
             self.txCounter = 0
             self.lastRxCounter = 0
             self.rxBuffer.removeAll()
+            self.loggedFirstUplink = false
+            self.loggedFirstDownlink = false
             self.isRunning = true
 
             let tcpOpts = NWProtocolTCP.Options()
@@ -95,6 +99,12 @@ public final class AudioBridgeClient {
         engine.connect(player, to: engine.mainMixerNode, format: targetFmt)
 
         let hwFormat = input.inputFormat(forBus: 0)
+        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+            DispatchQueue.main.async {
+                self.onLog?("Audio input unavailable (hwRate=\(hwFormat.sampleRate)); check Microphone permission.")
+            }
+            return
+        }
         let converter = AVAudioConverter(from: hwFormat, to: targetFmt)
 
         var pendingSamples: [Int16] = []
@@ -135,6 +145,9 @@ public final class AudioBridgeClient {
             self.engine = engine
             self.playerNode = player
             self.playbackFormat = targetFmt
+            DispatchQueue.main.async {
+                self.onLog?("Audio engine active (inRate=\(Int(hwFormat.sampleRate))Hz).")
+            }
         } catch {
             DispatchQueue.main.async { self.onLog?("AVAudioEngine error: \(error.localizedDescription)") }
         }
@@ -164,6 +177,10 @@ public final class AudioBridgeClient {
         framed.append(encrypted)
 
         conn.send(content: framed, completion: .contentProcessed { _ in })
+        if !loggedFirstUplink {
+            loggedFirstUplink = true
+            DispatchQueue.main.async { self.onLog?("Streaming mic audio to Android...") }
+        }
     }
 
     private func receiveLoop(_ conn: NWConnection) {
@@ -207,6 +224,10 @@ public final class AudioBridgeClient {
             lastRxCounter = counter
 
             let samples = ImaAdpcm.decode(plain)
+            if !loggedFirstDownlink {
+                loggedFirstDownlink = true
+                DispatchQueue.main.async { self.onLog?("Receiving call audio from Android...") }
+            }
             playDownlinkSamples(samples)
         }
     }

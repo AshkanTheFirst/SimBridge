@@ -75,6 +75,15 @@ struct MainTabView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
             } else if call.state == "offhook" {
+                if !call.isTest {
+                    Button {
+                        coordinator.toggleSpeaker()
+                    } label: {
+                        Image(systemName: coordinator.isSpeakerOn ? "speaker.wave.3.fill" : "speaker.slash.fill")
+                    }
+                    .buttonStyle(.bordered)
+                }
+
                 Button("پایان تماس") {
                     coordinator.rejectIncomingCall()
                 }

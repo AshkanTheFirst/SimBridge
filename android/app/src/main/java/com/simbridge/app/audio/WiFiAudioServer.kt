@@ -60,6 +60,7 @@ class WiFiAudioServer(
     private var inAppRecord: AudioRecord? = null
     private var inAppTrack: AudioTrack? = null
     private var savedSpeakerphone: Boolean? = null
+    private var savedVoiceVolume: Int? = null
 
     fun isSessionActive(): Boolean = active.get()
 
@@ -159,12 +160,19 @@ class WiFiAudioServer(
         inAppRecord = null
         inAppTrack = null
 
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         savedSpeakerphone?.let { prev ->
             runCatching {
-                val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                @Suppress("DEPRECATION")
                 am?.isSpeakerphoneOn = prev
             }
             savedSpeakerphone = null
+        }
+        savedVoiceVolume?.let { prevVol ->
+            runCatching {
+                am?.setStreamVolume(AudioManager.STREAM_VOICE_CALL, prevVol, 0)
+            }
+            savedVoiceVolume = null
         }
 
         runCatching { daemonSocket?.close() }
@@ -177,8 +185,16 @@ class WiFiAudioServer(
 
     private fun relayInAppSpeakerphone(iosSock: Socket, key: SecretKeySpec) {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        if (am != null && savedSpeakerphone == null) {
-            savedSpeakerphone = am.isSpeakerphoneOn
+        if (am != null) {
+            if (savedSpeakerphone == null) {
+                @Suppress("DEPRECATION")
+                savedSpeakerphone = am.isSpeakerphoneOn
+            }
+            if (savedVoiceVolume == null) {
+                savedVoiceVolume = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+                val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
+                runCatching { am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, maxVol, 0) }
+            }
             @Suppress("DEPRECATION")
             am.isSpeakerphoneOn = true
         }
@@ -189,10 +205,27 @@ class WiFiAudioServer(
         inAppTrack = trk
         Log.i(TAG, "In-app speakerphone audio started: rec=$recLabel trk=${trk != null}")
 
+        // Telecom dialer UI may reset speakerphone slightly after offhook starts; keep enforcing speaker route
+        val speakerKeeper = Thread {
+            while (active.get()) {
+                runCatching {
+                    @Suppress("DEPRECATION")
+                    if (am != null && !am.isSpeakerphoneOn) {
+                        am.isSpeakerphoneOn = true
+                        Log.i(TAG, "Re-enforced speakerphone=true")
+                    }
+                }
+                runCatching { Thread.sleep(500) }
+            }
+        }.also { it.start() }
+
         val iOut = DataOutputStream(iosSock.getOutputStream())
         val iIn = DataInputStream(iosSock.getInputStream())
 
         runCatching { trk?.play() }
+
+        var downlinkPackets = 0L
+        var uplinkPackets = 0L
 
         val downlinkThread = if (rec != null) {
             Thread {
@@ -212,6 +245,7 @@ class WiFiAudioServer(
                                 iOut.write(enc)
                                 iOut.flush()
                             }
+                            downlinkPackets += 1L
                         }
                     }
                 } catch (_: Throwable) {
@@ -221,25 +255,31 @@ class WiFiAudioServer(
             null
         }
 
-        var lastRxCounter = 0L
-        while (active.get()) {
-            val frameLen = iIn.readUnsignedShort()
-            if (frameLen < 9 + 16 || frameLen > 8192) break
-            val frame = ByteArray(frameLen)
-            iIn.readFully(frame)
-            if (frame[0] != DIR_C2S) continue
+        try {
+            var lastRxCounter = 0L
+            while (active.get()) {
+                val frameLen = iIn.readUnsignedShort()
+                if (frameLen < 9 + 16 || frameLen > 8192) break
+                val frame = ByteArray(frameLen)
+                iIn.readFully(frame)
+                if (frame[0] != DIR_C2S) continue
 
-            val counter = ByteBuffer.wrap(frame, 1, 8).long
-            if (counter <= lastRxCounter) continue
-            val plain = gcmDecrypt(key, DIR_C2S, counter, frame.copyOfRange(9, frame.size)) ?: continue
-            lastRxCounter = counter
+                val counter = ByteBuffer.wrap(frame, 1, 8).long
+                if (counter <= lastRxCounter) continue
+                val plain = gcmDecrypt(key, DIR_C2S, counter, frame.copyOfRange(9, frame.size)) ?: continue
+                lastRxCounter = counter
 
-            val pcm = ImaAdpcm.decode(plain)
-            if (pcm.isNotEmpty()) {
-                trk?.write(pcm, 0, pcm.size)
+                val pcm = ImaAdpcm.decode(plain)
+                if (pcm.isNotEmpty()) {
+                    trk?.write(pcm, 0, pcm.size)
+                    uplinkPackets += 1L
+                }
             }
+        } finally {
+            Log.i(TAG, "Audio relay ended: rec=$recLabel downlinkPkts=$downlinkPackets uplinkPkts=$uplinkPackets")
+            downlinkThread?.interrupt()
+            speakerKeeper.interrupt()
         }
-        downlinkThread?.interrupt()
     }
 
     @SuppressLint("MissingPermission")
@@ -253,11 +293,12 @@ class WiFiAudioServer(
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(FRAME_SAMPLES * 4)
 
+        // During GSM MODE_IN_CALL on Huawei EMUI, MIC/VOICE_RECOGNITION avoid VoIP DSP conflict
         val candidates = listOf(
             MediaRecorder.AudioSource.VOICE_CALL to "VOICE_CALL",
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION to "VOICE_COMM",
             MediaRecorder.AudioSource.VOICE_RECOGNITION to "VOICE_REC",
-            MediaRecorder.AudioSource.MIC to "MIC"
+            MediaRecorder.AudioSource.MIC to "MIC",
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION to "VOICE_COMM"
         )
         for ((src, label) in candidates) {
             val rec = runCatching {
@@ -288,7 +329,7 @@ class WiFiAudioServer(
             AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )

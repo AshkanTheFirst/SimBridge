@@ -128,6 +128,9 @@ class SimBridgeService : Service() {
     private var callSyncJob: Job? = null
     @Volatile
     private var fullSyncRunning: Boolean = false
+    private val audioStartLock = Any()
+    @Volatile
+    private var audioStartingOrActive: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
@@ -292,25 +295,45 @@ class SimBridgeService : Service() {
         _state.value = _state.value.copy(lastEvent = "وضعیت تماس ($ev): ${name ?: cleanNum}")
 
         if (ev == "offhook") {
-            scope.launch {
-                if (audioServer.isSessionActive()) return@launch
-                val probe = audioServer.probeDaemon()
-                if (probe.daemonRunning) {
-                    val info = audioServer.startSession()
-                    if (info != null) {
-                        bleServer.sendEncryptedJson(
-                            JSONObject()
-                                .put("type", "audio_ready")
-                                .put("host", info.host)
-                                .put("port", info.port)
-                                .put("sampleRate", 16000)
-                                .put("codec", "ima_adpcm")
-                                .put("sessionToken", info.tokenBase64)
-                        )
+            val shouldStart = synchronized(audioStartLock) {
+                if (audioStartingOrActive || audioServer.isSessionActive()) {
+                    false
+                } else {
+                    audioStartingOrActive = true
+                    true
+                }
+            }
+            if (shouldStart) {
+                scope.launch {
+                    try {
+                        val probe = audioServer.probeDaemon()
+                        if (probe.daemonRunning) {
+                            val info = audioServer.startSession()
+                            if (info != null) {
+                                bleServer.sendEncryptedJson(
+                                    JSONObject()
+                                        .put("type", "audio_ready")
+                                        .put("host", info.host)
+                                        .put("port", info.port)
+                                        .put("sampleRate", 16000)
+                                        .put("codec", "ima_adpcm")
+                                        .put("sessionToken", info.tokenBase64)
+                                )
+                            } else {
+                                audioStartingOrActive = false
+                            }
+                        } else {
+                            audioStartingOrActive = false
+                        }
+                    } catch (_: Throwable) {
+                        audioStartingOrActive = false
                     }
                 }
             }
         } else if (ev == "idle" || ev == "missed") {
+            synchronized(audioStartLock) {
+                audioStartingOrActive = false
+            }
             audioServer.stopSession()
             bleServer.sendEncryptedJson(JSONObject().put("type", "audio_stopped"))
             scheduleIncrementalCallLogSync(900L)
