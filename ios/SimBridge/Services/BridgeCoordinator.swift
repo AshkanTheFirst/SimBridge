@@ -257,6 +257,16 @@ public final class BridgeCoordinator: ObservableObject {
                 self?.activeCallBanner = nil
             }
         }
+
+        callKitManager.onCallKitError = { [weak self] msg in
+            Task { @MainActor [weak self] in
+                self?.appendLog(msg)
+            }
+        }
+
+        callKitManager.onIncomingCallFallback = { number, displayName in
+            NotificationService.shared.postIncomingCallNotification(number: number, name: displayName)
+        }
     }
 
     private func handleIncomingMessage(_ message: IncomingBridgeMessage) {
@@ -299,7 +309,10 @@ public final class BridgeCoordinator: ObservableObject {
         case .callEvent(let event):
             callKitManager.handleRemoteCallEvent(event)
             switch event.state {
-            case "ringing", "offhook":
+            case "ringing":
+                activeCallBanner = ActiveCallBanner(number: event.number, name: event.name, state: event.state)
+                NotificationService.shared.postIncomingCallNotification(number: event.number, name: event.name)
+            case "offhook":
                 activeCallBanner = ActiveCallBanner(number: event.number, name: event.name, state: event.state)
             case "missed":
                 activeCallBanner = nil

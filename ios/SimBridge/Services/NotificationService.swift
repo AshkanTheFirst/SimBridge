@@ -1,11 +1,20 @@
 import Foundation
 import UserNotifications
 
-public final class NotificationService: NSObject {
+public final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
     public static let shared = NotificationService()
 
     private override init() {
         super.init()
+        UNUserNotificationCenter.current().delegate = self
+    }
+
+    public func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound, .list])
     }
 
     public func requestAuthorization(completion: ((Bool) -> Void)? = nil) {
@@ -34,6 +43,20 @@ public final class NotificationService: NSObject {
 
         let request = UNNotificationRequest(
             identifier: "sms-\(sms.id)",
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(request)
+    }
+
+    public func postIncomingCallNotification(number: String, name: String?) {
+        let content = UNMutableNotificationContent()
+        content.title = "تماس ورودی"
+        content.body = (name?.isEmpty == false) ? "\(name!) (\(number))" : number
+        content.sound = .default
+
+        let request = UNNotificationRequest(
+            identifier: "incoming-call-active",
             content: content,
             trigger: nil
         )

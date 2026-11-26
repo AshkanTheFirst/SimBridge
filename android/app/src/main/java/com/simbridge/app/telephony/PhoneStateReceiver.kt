@@ -28,7 +28,16 @@ class PhoneStateReceiver : BroadcastReceiver() {
             else -> TelephonyManager.CALL_STATE_IDLE
         }
 
-        if (newState == lastState) return
+        if (newState == lastState) {
+            if (newState == TelephonyManager.CALL_STATE_RINGING &&
+                !incomingNumber.isNullOrBlank() &&
+                incomingNumber != activeNumber
+            ) {
+                activeNumber = incomingNumber
+                SimBridgeService.notifyCallEvent(context, "ringing", incomingNumber)
+            }
+            return
+        }
 
         val mappedEvent = when {
             newState == TelephonyManager.CALL_STATE_RINGING -> "ringing"

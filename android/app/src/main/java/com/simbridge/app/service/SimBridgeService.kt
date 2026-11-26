@@ -9,6 +9,8 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
+import android.telephony.PhoneStateListener
+import android.telephony.TelephonyManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.simbridge.app.ble.BleGattServerManager
@@ -99,12 +101,19 @@ class SimBridgeService : Service() {
     private lateinit var pairingStore: PairingStore
     private lateinit var telephony: TelephonyHelper
     private lateinit var bleServer: BleGattServerManager
+    private var telephonyManager: TelephonyManager? = null
+    @Suppress("DEPRECATION")
+    private var phoneStateListener: PhoneStateListener? = null
+    private var lastCallStateSent: String? = null
+    private var lastCallNumberSent: String? = null
+    private var lastCallSentAtMs: Long = 0L
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
         pairingStore = PairingStore(applicationContext)
         telephony = TelephonyHelper(applicationContext)
+        registerLiveCallListener()
         bleServer = BleGattServerManager(
             context = applicationContext,
             pskProvider = { pairingStore.getOrCreateIdentity().second },
@@ -185,25 +194,84 @@ class SimBridgeService : Service() {
             ACTION_CALL_EVENT -> {
                 val ev = intent.getStringExtra("event").orEmpty()
                 val num = intent.getStringExtra("number").orEmpty()
-                val name = telephony.resolveContactName(num)
-                val json = JSONObject()
-                    .put("type", "call_event")
-                    .put("state", ev)
-                    .put("number", num)
-                    .put("name", name ?: JSONObject.NULL)
-                    .put("simSlot", 0)
-                    .put("timestamp", System.currentTimeMillis())
-                bleServer.sendEncryptedJson(json)
-                _state.value = _state.value.copy(lastEvent = "وضعیت تماس ($ev): ${name ?: num}")
+                emitCallEventDeduped(ev, num)
             }
         }
         return START_STICKY
     }
 
     override fun onDestroy() {
+        unregisterLiveCallListener()
         bleServer.stop()
         scope.cancel()
         super.onDestroy()
+    }
+
+    @Synchronized
+    private fun emitCallEventDeduped(ev: String, num: String) {
+        val cleanNum = num.ifBlank { "Unknown" }
+        val now = System.currentTimeMillis()
+        val isDuplicate = ev == lastCallStateSent &&
+            (cleanNum == lastCallNumberSent || (cleanNum == "Unknown" && lastCallNumberSent != "Unknown")) &&
+            (now - lastCallSentAtMs) < 3000L
+        if (isDuplicate) return
+
+        lastCallStateSent = ev
+        lastCallNumberSent = cleanNum
+        lastCallSentAtMs = now
+
+        val name = telephony.resolveContactName(cleanNum)
+        val json = JSONObject()
+            .put("type", "call_event")
+            .put("state", ev)
+            .put("number", cleanNum)
+            .put("name", name ?: JSONObject.NULL)
+            .put("simSlot", 0)
+            .put("timestamp", now)
+        bleServer.sendEncryptedJson(json)
+        _state.value = _state.value.copy(lastEvent = "وضعیت تماس ($ev): ${name ?: cleanNum}")
+    }
+
+    @Suppress("DEPRECATION")
+    private fun registerLiveCallListener() {
+        runCatching {
+            val tm = getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
+            telephonyManager = tm
+            var prevState = TelephonyManager.CALL_STATE_IDLE
+            var prevNumber: String? = null
+            val listener = object : PhoneStateListener() {
+                override fun onCallStateChanged(state: Int, phoneNumber: String?) {
+                    if (!phoneNumber.isNullOrBlank()) {
+                        prevNumber = phoneNumber
+                    }
+                    val mapped = when {
+                        state == TelephonyManager.CALL_STATE_RINGING -> "ringing"
+                        state == TelephonyManager.CALL_STATE_OFFHOOK -> "offhook"
+                        prevState == TelephonyManager.CALL_STATE_RINGING && state == TelephonyManager.CALL_STATE_IDLE -> "missed"
+                        state == TelephonyManager.CALL_STATE_IDLE && prevState != TelephonyManager.CALL_STATE_IDLE -> "idle"
+                        else -> null
+                    }
+                    val numToUse = prevNumber ?: phoneNumber ?: "Unknown"
+                    if (state == TelephonyManager.CALL_STATE_IDLE) {
+                        prevNumber = null
+                    }
+                    prevState = state
+                    if (mapped != null) {
+                        emitCallEventDeduped(mapped, numToUse)
+                    }
+                }
+            }
+            phoneStateListener = listener
+            tm.listen(listener, PhoneStateListener.LISTEN_CALL_STATE)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun unregisterLiveCallListener() {
+        runCatching {
+            phoneStateListener?.let { telephonyManager?.listen(it, PhoneStateListener.LISTEN_NONE) }
+        }
+        phoneStateListener = null
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

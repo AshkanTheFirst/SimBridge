@@ -13,13 +13,15 @@ public final class CallKitManager: NSObject {
     public var onRejectRequested: (() -> Void)?
     public var onCallAnswered: ((String) -> Void)?
     public var onCallEnded: (() -> Void)?
+    public var onCallKitError: ((String) -> Void)?
+    public var onIncomingCallFallback: ((_ number: String, _ displayName: String?) -> Void)?
 
     public override init() {
         let config = CXProviderConfiguration()
         config.supportsVideo = false
         config.maximumCallGroups = 1
         config.maximumCallsPerCallGroup = 1
-        config.supportedHandleTypes = [.phoneNumber]
+        config.supportedHandleTypes = [.phoneNumber, .generic]
         config.includesCallsInRecents = true
 
         self.provider = CXProvider(configuration: config)
@@ -73,8 +75,19 @@ public final class CallKitManager: NSObject {
     }
 
     private func reportIncomingCallInternal(number: String, displayName: String?) {
+        let cleanNumber = number.isEmpty ? "Unknown" : number
+        let handleType: CXHandle.HandleType = cleanNumber.contains(where: { $0.isNumber }) ? .phoneNumber : .generic
+
         if let existingUUID = activeCallUUID {
-            if activeNumber == number {
+            if activeNumber == cleanNumber {
+                return
+            }
+            if activeNumber == "Unknown" && cleanNumber != "Unknown" {
+                let updated = CXCallUpdate()
+                updated.remoteHandle = CXHandle(type: handleType, value: cleanNumber)
+                updated.localizedCallerName = (displayName?.isEmpty == false) ? displayName : cleanNumber
+                activeNumber = cleanNumber
+                provider.reportCall(with: existingUUID, updated: updated)
                 return
             }
             provider.reportCall(with: existingUUID, endedAt: Date(), reason: .remoteEnded)
@@ -83,8 +96,7 @@ public final class CallKitManager: NSObject {
 
         let uuid = UUID()
         let update = CXCallUpdate()
-        let cleanNumber = number.isEmpty ? "Unknown" : number
-        update.remoteHandle = CXHandle(type: .phoneNumber, value: cleanNumber)
+        update.remoteHandle = CXHandle(type: handleType, value: cleanNumber)
         update.localizedCallerName = (displayName?.isEmpty == false) ? displayName : cleanNumber
         update.hasVideo = false
         update.supportsHolding = false
@@ -97,11 +109,16 @@ public final class CallKitManager: NSObject {
         isAnsweredLocally = false
 
         provider.reportNewIncomingCall(with: uuid, update: update) { error in
-            if error != nil {
+            if let error {
+                let desc = error.localizedDescription
                 self.stateQueue.async {
                     if self.activeCallUUID == uuid {
                         self.clearActiveCall()
                     }
+                }
+                DispatchQueue.main.async {
+                    self.onCallKitError?("CallKit failed: \(desc)")
+                    self.onIncomingCallFallback?(cleanNumber, displayName)
                 }
             }
         }
