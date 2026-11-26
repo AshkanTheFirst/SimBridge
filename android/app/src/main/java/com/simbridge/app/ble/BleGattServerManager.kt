@@ -56,6 +56,9 @@ class BleGattServerManager(
 
     private val txQueue = ConcurrentLinkedQueue<ByteArray>()
     private val txInFlight = AtomicBoolean(false)
+    private val txLock = Any()
+    @Volatile
+    private var lastTxStartMs: Long = 0L
 
     val isConnected: Boolean get() = connectedDevice != null
     val isEncrypted: Boolean get() = session?.isReady == true
@@ -213,11 +216,13 @@ class BleGattServerManager(
     }
 
     fun sendEncryptedJson(json: JSONObject): Boolean {
-        val s = session ?: return false
-        if (!s.isReady || connectedDevice == null || !notificationsEnabled) return false
-        val encrypted = s.encrypt(json.toString().toByteArray(Charsets.UTF_8)) ?: return false
-        enqueuePayload(encrypted)
-        return true
+        synchronized(txLock) {
+            val s = session ?: return false
+            if (!s.isReady || connectedDevice == null || !notificationsEnabled) return false
+            val encrypted = s.encrypt(json.toString().toByteArray(Charsets.UTF_8)) ?: return false
+            enqueuePayloadLocked(encrypted)
+            return true
+        }
     }
 
     private fun handleEnvelope(packet: ByteArray) {
@@ -231,7 +236,10 @@ class BleGattServerManager(
                     Log.w(TAG, "CLIENT_HELLO verification failed")
                     return
                 }
-                enqueuePayload(serverHello)
+                Log.i(TAG, "CLIENT_HELLO verified; sending SERVER_HELLO")
+                synchronized(txLock) {
+                    enqueuePayloadLocked(serverHello)
+                }
                 onConnectionStateChanged(true, true, connectedDevice?.address, negotiatedMtu)
             }
             CryptoSession.TYPE_ENCRYPTED_DATA -> {
@@ -241,6 +249,7 @@ class BleGattServerManager(
                 }
                 runCatching {
                     val json = JSONObject(String(plain, Charsets.UTF_8))
+                    Log.i(TAG, "Received cmd: ${json.optString("type")}")
                     onEncryptedCommand(json)
                 }.onFailure {
                     Log.e(TAG, "Invalid JSON payload", it)
@@ -249,7 +258,7 @@ class BleGattServerManager(
         }
     }
 
-    private fun enqueuePayload(payload: ByteArray) {
+    private fun enqueuePayloadLocked(payload: ByteArray) {
         val maxFramePayload = (negotiatedMtu - 7).coerceAtLeast(16)
         val msgId = msgIdGen.getAndIncrement() and 0xFFFF
         val frames = ChunkFramer.chunk(msgId, payload, maxFramePayload)
@@ -262,6 +271,12 @@ class BleGattServerManager(
         val server = gattServer ?: return
         val txChar = txCharacteristic ?: return
         if (!notificationsEnabled) return
+
+        // Watchdog: recover if a BLE stack callback is lost on Huawei EMUI
+        if (txInFlight.get() && System.currentTimeMillis() - lastTxStartMs > 2000L) {
+            Log.w(TAG, "TX watchdog reset stale txInFlight")
+            txInFlight.set(false)
+        }
         if (!txInFlight.compareAndSet(false, true)) return
 
         val next = txQueue.poll()
@@ -269,6 +284,7 @@ class BleGattServerManager(
             txInFlight.set(false)
             return
         }
+        lastTxStartMs = System.currentTimeMillis()
 
         val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             server.notifyCharacteristicChanged(device, txChar, false, next) == BluetoothStatusCodesCompat.SUCCESS
@@ -280,7 +296,7 @@ class BleGattServerManager(
         }
 
         if (!ok) {
-            Log.w(TAG, "notifyCharacteristicChanged failed, retrying/dropping")
+            Log.w(TAG, "notifyCharacteristicChanged failed")
             txInFlight.set(false)
         }
     }

@@ -68,33 +68,40 @@ class TelephonyHelper(private val context: Context) {
             .put("sims", simsArray)
     }
 
-    fun resolveContactName(phoneNumber: String): String? {
-        val normalized = normalizeSuffix(phoneNumber)
-        if (normalized.length < 7) return null
-
+    fun buildContactSuffixMap(): Map<String, String> {
+        val map = HashMap<String, String>()
         val uri = ContactsContract.CommonDataKinds.Phone.CONTENT_URI
         val projection = arrayOf(
             ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
             ContactsContract.CommonDataKinds.Phone.NUMBER
         )
-        return runCatching {
+        runCatching {
             context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
                 val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
                 val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
                 while (cursor.moveToNext()) {
+                    val name = cursor.getString(nameIdx)?.takeIf { it.isNotBlank() } ?: continue
                     val num = cursor.getString(numIdx).orEmpty()
-                    if (normalizeSuffix(num) == normalized) {
-                        return@use cursor.getString(nameIdx)
+                    val key = normalizeSuffix(num)
+                    if (key.length >= 7) {
+                        map.putIfAbsent(key, name)
                     }
                 }
-                null
             }
-        }.getOrNull()
+        }
+        return map
+    }
+
+    fun resolveContactName(phoneNumber: String): String? {
+        val normalized = normalizeSuffix(phoneNumber)
+        if (normalized.length < 7) return null
+        return buildContactSuffixMap()[normalized]
     }
 
     fun readRecentSms(limit: Int = 80): List<JSONObject> {
         val results = mutableListOf<JSONObject>()
         val simsBySubId = getActiveSims().associateBy { it.subId }
+        val contactMap = buildContactSuffixMap()
         val projection = arrayOf(
             Telephony.Sms._ID,
             Telephony.Sms.ADDRESS,
@@ -126,6 +133,7 @@ class TelephonyHelper(private val context: Context) {
                     val address = cursor.getString(addrIdx).orEmpty()
                     val subId = if (subIdx >= 0) cursor.getInt(subIdx) else -1
                     val slot = simsBySubId[subId]?.slot ?: 0
+                    val contactName = contactMap[normalizeSuffix(address)]
                     results.add(
                         JSONObject()
                             .put("id", cursor.getString(idIdx).orEmpty())
@@ -134,7 +142,7 @@ class TelephonyHelper(private val context: Context) {
                             .put("timestamp", cursor.getLong(dateIdx))
                             .put("isOutgoing", smsType == Telephony.Sms.MESSAGE_TYPE_SENT)
                             .put("simSlot", slot)
-                            .put("contactName", resolveContactName(address) ?: JSONObject.NULL)
+                            .put("contactName", contactName ?: JSONObject.NULL)
                     )
                 }
             }
@@ -180,6 +188,7 @@ class TelephonyHelper(private val context: Context) {
 
     fun readCallLogs(limit: Int = 50): List<JSONObject> {
         val results = mutableListOf<JSONObject>()
+        val contactMap = buildContactSuffixMap()
         val projection = arrayOf(
             CallLog.Calls._ID,
             CallLog.Calls.NUMBER,
@@ -205,7 +214,7 @@ class TelephonyHelper(private val context: Context) {
                 while (cursor.moveToNext() && results.size < limit) {
                     val num = cursor.getString(numIdx).orEmpty()
                     val cachedName = cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }
-                        ?: resolveContactName(num)
+                        ?: contactMap[normalizeSuffix(num)]
                     val typeStr = when (cursor.getInt(typeIdx)) {
                         CallLog.Calls.INCOMING_TYPE -> "incoming"
                         CallLog.Calls.OUTGOING_TYPE -> "outgoing"

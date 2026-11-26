@@ -323,11 +323,14 @@ class SimBridgeService : Service() {
                 bleServer.sendEncryptedJson(telephony.buildStatusJson())
             }
             "sync_all" -> {
+                _state.value = _state.value.copy(lastEvent = "در حال همگام‌سازی پیامک، مخاطبین و تماس‌ها...")
+                updateNotification()
                 bleServer.sendEncryptedJson(telephony.buildStatusJson())
                 sendBatched("sms_history", telephony.readRecentSms(cmd.optInt("smsLimit", 80)), 15)
                 sendBatched("contacts_sync", telephony.readContacts(500), 25)
                 sendBatched("call_log_sync", telephony.readCallLogs(cmd.optInt("callLimit", 50)), 20)
                 _state.value = _state.value.copy(lastEvent = "همگام‌سازی کامل با آیفون انجام شد")
+                updateNotification()
             }
             "send_sms" -> {
                 val reqId = cmd.optString("reqId")

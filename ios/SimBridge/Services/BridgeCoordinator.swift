@@ -308,7 +308,10 @@ public final class BridgeCoordinator: ObservableObject {
                 self.refreshLiveActivityIfRunning()
                 if state == .encrypted {
                     self.syncAll()
-                    self.probeAndroidAudio()
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        self?.probeAndroidAudio()
+                    }
                 }
             }
         }
