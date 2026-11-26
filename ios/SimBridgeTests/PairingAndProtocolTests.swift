@@ -69,7 +69,9 @@ final class PairingAndProtocolTests: XCTestCase {
     }
 
     func testImaAdpcmRoundTripExactCount() {
-        let samples: [Int16] = (0..<320).map { Int16((($0 * 137) % 12000) - 6000) }
+        let samples: [Int16] = (0..<320).map { i in
+            Int16(sin(2.0 * Double.pi * 440.0 * Double(i) / 16000.0) * 10000.0)
+        }
         let encoded = ImaAdpcm.encode(samples)
         XCTAssertLessThan(encoded.count, samples.count * 2)
         let decoded = ImaAdpcm.decode(encoded)
