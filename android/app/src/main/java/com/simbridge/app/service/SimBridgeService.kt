@@ -13,6 +13,7 @@ import android.telephony.PhoneStateListener
 import android.telephony.TelephonyManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.simbridge.app.audio.WiFiAudioServer
 import com.simbridge.app.ble.BleGattServerManager
 import com.simbridge.app.crypto.PairingStore
 import com.simbridge.app.telephony.TelephonyHelper
@@ -101,6 +102,7 @@ class SimBridgeService : Service() {
     private lateinit var pairingStore: PairingStore
     private lateinit var telephony: TelephonyHelper
     private lateinit var bleServer: BleGattServerManager
+    private lateinit var audioServer: WiFiAudioServer
     private var telephonyManager: TelephonyManager? = null
     @Suppress("DEPRECATION")
     private var phoneStateListener: PhoneStateListener? = null
@@ -113,6 +115,9 @@ class SimBridgeService : Service() {
         createNotificationChannel()
         pairingStore = PairingStore(applicationContext)
         telephony = TelephonyHelper(applicationContext)
+        audioServer = WiFiAudioServer { msg ->
+            _state.value = _state.value.copy(lastEvent = msg)
+        }
         registerLiveCallListener()
         bleServer = BleGattServerManager(
             context = applicationContext,
@@ -202,6 +207,7 @@ class SimBridgeService : Service() {
 
     override fun onDestroy() {
         unregisterLiveCallListener()
+        audioServer.stopSession()
         bleServer.stop()
         scope.cancel()
         super.onDestroy()
@@ -230,6 +236,29 @@ class SimBridgeService : Service() {
             .put("timestamp", now)
         bleServer.sendEncryptedJson(json)
         _state.value = _state.value.copy(lastEvent = "وضعیت تماس ($ev): ${name ?: cleanNum}")
+
+        if (ev == "offhook") {
+            scope.launch {
+                val probe = audioServer.probeDaemon()
+                if (probe.daemonRunning) {
+                    val info = audioServer.startSession()
+                    if (info != null) {
+                        bleServer.sendEncryptedJson(
+                            JSONObject()
+                                .put("type", "audio_ready")
+                                .put("host", info.host)
+                                .put("port", info.port)
+                                .put("sampleRate", 16000)
+                                .put("codec", "ima_adpcm")
+                                .put("sessionToken", info.tokenBase64)
+                        )
+                    }
+                }
+            }
+        } else if (ev == "idle" || ev == "missed") {
+            audioServer.stopSession()
+            bleServer.sendEncryptedJson(JSONObject().put("type", "audio_stopped"))
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -320,6 +349,23 @@ class SimBridgeService : Service() {
                 val ok = telephony.rejectIncomingCall()
                 _state.value = _state.value.copy(
                     lastEvent = if (ok) "تماس ورودی از روی آیفون رد شد" else "رد تماس پشتیبانی نشد"
+                )
+            }
+            "answer_call" -> {
+                val ok = telephony.acceptIncomingCall()
+                _state.value = _state.value.copy(
+                    lastEvent = if (ok) "تماس از روی آیفون پاسخ داده شد" else "پاسخ تماس پشتیبانی نشد"
+                )
+            }
+            "probe_audio" -> {
+                val st = audioServer.probeDaemon()
+                bleServer.sendEncryptedJson(
+                    JSONObject()
+                        .put("type", "audio_capabilities")
+                        .put("daemonRunning", st.daemonRunning)
+                        .put("twoWaySupported", st.daemonRunning)
+                        .put("listenOnlySupported", st.daemonRunning)
+                        .put("detail", st.detail)
                 )
             }
         }

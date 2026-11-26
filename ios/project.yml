@@ -10,9 +10,8 @@ settings:
   base:
     SWIFT_VERSION: "5.9"
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-    MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "1"
-    PRODUCT_NAME: SimBridge
+    MARKETING_VERSION: "1.1.0"
+    CURRENT_PROJECT_VERSION: "2"
     TARGETED_DEVICE_FAMILY: "1"
     SUPPORTS_MACCATALYST: NO
 
@@ -25,6 +24,9 @@ targets:
       - path: SimBridge
         excludes:
           - "**/*.md"
+      - path: SimBridgeShared
+    dependencies:
+      - target: SimBridgeWidget
     settings:
       base:
         GENERATE_INFOPLIST_FILE: NO
@@ -35,6 +37,21 @@ targets:
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         CODE_SIGN_STYLE: Automatic
         ENABLE_PREVIEWS: YES
+
+  SimBridgeWidget:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: SimBridgeWidget
+      - path: SimBridgeShared
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: NO
+        PRODUCT_NAME: SimBridgeWidget
+        PRODUCT_BUNDLE_IDENTIFIER: com.simbridge.ios.widget
+        INFOPLIST_FILE: SimBridgeWidget-Info.plist
+        CODE_SIGN_STYLE: Automatic
 
   SimBridgeTests:
     type: bundle.unit-test
@@ -57,6 +74,7 @@ schemes:
     build:
       targets:
         SimBridge: all
+        SimBridgeWidget: all
         SimBridgeTests: [test]
     test:
       targets:

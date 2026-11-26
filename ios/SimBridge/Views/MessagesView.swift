@@ -65,11 +65,26 @@ struct MessagesView: View {
                             NavigationLink {
                                 ConversationDetailView(thread: thread)
                             } label: {
+                                let threadUnread = coordinator.unreadCount(for: thread)
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack {
+                                        if threadUnread > 0 {
+                                            Circle()
+                                                .fill(Color.accentColor)
+                                                .frame(width: 8, height: 8)
+                                        }
                                         Text(thread.displayName)
-                                            .font(.headline)
+                                            .font(threadUnread > 0 ? .headline.bold() : .headline)
                                         Spacer()
+                                        if threadUnread > 0 {
+                                            Text("\(threadUnread)")
+                                                .font(.caption2.bold())
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.accentColor)
+                                                .foregroundStyle(.white)
+                                                .clipShape(Capsule())
+                                        }
                                         if let date = thread.latestMessage?.date {
                                             Text(date, style: .time)
                                                 .font(.caption2)
@@ -179,6 +194,9 @@ struct ConversationDetailView: View {
         }
         .navigationTitle(thread.displayName)
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            coordinator.markThreadRead(thread)
+        }
     }
 
     private func messageBubble(_ msg: SmsMessageItem) -> some View {

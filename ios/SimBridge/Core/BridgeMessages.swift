@@ -129,6 +129,21 @@ public struct SmsSentAck: Codable, Equatable {
     public let error: String?
 }
 
+public struct AudioReadyInfo: Codable, Equatable {
+    public let host: String
+    public let port: Int
+    public let sampleRate: Int
+    public let codec: String
+    public let sessionToken: String
+}
+
+public struct AudioCapabilitiesInfo: Codable, Equatable {
+    public let daemonRunning: Bool
+    public let twoWaySupported: Bool
+    public let listenOnlySupported: Bool
+    public let detail: String
+}
+
 public enum IncomingBridgeMessage: Equatable {
     case status(BridgeStatus)
     case smsReceived(SmsMessageItem)
@@ -137,6 +152,9 @@ public enum IncomingBridgeMessage: Equatable {
     case callLogSync(items: [CallLogItem], done: Bool)
     case callEvent(CallEvent)
     case smsSentAck(SmsSentAck)
+    case audioReady(AudioReadyInfo)
+    case audioStopped
+    case audioCapabilities(AudioCapabilitiesInfo)
     case unknown(type: String)
 
     private struct EnvelopeType: Decodable {
@@ -179,6 +197,12 @@ public enum IncomingBridgeMessage: Equatable {
             return .callEvent(try decoder.decode(CallEvent.self, from: data))
         case "sms_sent_ack":
             return .smsSentAck(try decoder.decode(SmsSentAck.self, from: data))
+        case "audio_ready":
+            return .audioReady(try decoder.decode(AudioReadyInfo.self, from: data))
+        case "audio_stopped":
+            return .audioStopped
+        case "audio_capabilities":
+            return .audioCapabilities(try decoder.decode(AudioCapabilitiesInfo.self, from: data))
         default:
             return .unknown(type: envelope.type)
         }
@@ -210,6 +234,14 @@ public enum OutgoingBridgeCommand {
 
     public static func rejectCall() throws -> Data {
         try JSONSerialization.data(withJSONObject: ["type": "reject_call"])
+    }
+
+    public static func answerCall() throws -> Data {
+        try JSONSerialization.data(withJSONObject: ["type": "answer_call"])
+    }
+
+    public static func probeAudio() throws -> Data {
+        try JSONSerialization.data(withJSONObject: ["type": "probe_audio"])
     }
 }
 

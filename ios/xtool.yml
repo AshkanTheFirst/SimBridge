@@ -1,0 +1,8 @@
+version: 1
+bundleID: com.simbridge.ios
+product: SimBridge
+infoPath: SimBridge/Info.plist
+iconPath: Icon.png
+extensions:
+  - product: SimBridgeWidget
+    infoPath: SimBridgeWidget-Info.plist

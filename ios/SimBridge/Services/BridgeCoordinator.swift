@@ -36,11 +36,20 @@ public final class BridgeCoordinator: ObservableObject {
     @Published public private(set) var lastSmsAck: SmsSentAck?
     @Published public var pairingError: String?
     @Published public private(set) var notificationStatus: UNAuthorizationStatus = .notDetermined
+    @Published public private(set) var unreadMessageIds: Set<String> = []
+    @Published public private(set) var audioCapabilities: AudioCapabilitiesInfo?
+    @Published public private(set) var isAudioStreaming: Bool = false
+    @Published public private(set) var isLiveActivityActive: Bool = false
     @AppStorage("autoCopyOtp") public var autoCopyOtp: Bool = true
 
     private let keychain: PairingKeychainStore
+    private let cacheStore: BridgeCacheStore
     private let bleManager: BleCentralManager
     private let callKitManager: CallKitManager
+    private let liveActivityManager = LiveActivityManager()
+    private let audioClient = AudioBridgeClient()
+    private var pendingAudioReady: AudioReadyInfo?
+    private var isAudioSessionActive = false
 
     private var pendingSmsDrafts: [String: SmsMessageItem] = [:]
     private var incomingSmsBuffer: [SmsMessageItem] = []
@@ -49,17 +58,27 @@ public final class BridgeCoordinator: ObservableObject {
 
     public init(
         keychain: PairingKeychainStore = PairingKeychainStore(),
+        cacheStore: BridgeCacheStore = BridgeCacheStore(),
         bleManager: BleCentralManager = BleCentralManager(),
         callKitManager: CallKitManager = CallKitManager()
     ) {
         self.keychain = keychain
+        self.cacheStore = cacheStore
         self.bleManager = bleManager
         self.callKitManager = callKitManager
         self.identity = keychain.load()
         Self.shared = self
 
+        let cached = cacheStore.load()
+        self.messages = cached.messages
+        self.contacts = cached.contacts
+        self.callLogs = cached.callLogs
+        self.unreadMessageIds = cached.unreadMessageIds
+        self.isLiveActivityActive = liveActivityManager.isRunning
+
         wireCallbacks()
         refreshNotificationStatus()
+        applyAppBadgeCount()
         NotificationService.shared.requestAuthorization { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshNotificationStatus()
@@ -69,6 +88,61 @@ public final class BridgeCoordinator: ObservableObject {
         if let identity {
             bleManager.configure(identity: identity, autoConnect: true)
         }
+    }
+
+    public var unreadCount: Int {
+        unreadMessageIds.count
+    }
+
+    public func unreadCount(for thread: SmsThread) -> Int {
+        thread.messages.filter { unreadMessageIds.contains($0.id) }.count
+    }
+
+    public func markThreadRead(_ thread: SmsThread) {
+        let ids = Set(thread.messages.map(\.id))
+        let before = unreadMessageIds.count
+        unreadMessageIds.subtract(ids)
+        if unreadMessageIds.count != before {
+            persistCache()
+            applyAppBadgeCount()
+            refreshLiveActivityIfRunning()
+        }
+    }
+
+    public func markAllRead() {
+        guard !unreadMessageIds.isEmpty else { return }
+        unreadMessageIds.removeAll()
+        persistCache()
+        applyAppBadgeCount()
+        refreshLiveActivityIfRunning()
+    }
+
+    public func toggleLiveActivity() {
+        if liveActivityManager.isRunning {
+            liveActivityManager.endAll()
+            isLiveActivityActive = false
+            appendLog("Live Activity / Dynamic Island stopped.")
+        } else {
+            let deviceName = bridgeStatus?.deviceName ?? identity?.deviceName ?? "Android Phone"
+            liveActivityManager.startOrUpdate(
+                deviceName: deviceName,
+                isConnected: connectionState.isConnected,
+                isEncrypted: connectionState.isEncrypted,
+                battery: bridgeStatus?.battery ?? -1,
+                isCharging: bridgeStatus?.charging ?? false,
+                simSummary: buildSimSummary(),
+                unreadCount: unreadCount
+            )
+            isLiveActivityActive = liveActivityManager.isRunning
+            appendLog(isLiveActivityActive ? "Live Activity started." : "Live Activity unavailable in Settings.")
+        }
+    }
+
+    public func probeAndroidAudio() {
+        guard connectionState.isEncrypted,
+              let data = try? OutgoingBridgeCommand.probeAudio() else { return }
+        bleManager.sendEncryptedJson(data)
+        appendLog("Probing Android Phase 2 audio daemon...")
     }
 
     public var latestOtpMessage: SmsMessageItem? {
@@ -124,14 +198,20 @@ public final class BridgeCoordinator: ObservableObject {
 
     public func unpair() {
         bleManager.disconnect()
+        audioClient.stop()
+        liveActivityManager.endAll()
         keychain.clear()
+        cacheStore.clear()
         identity = nil
         bridgeStatus = nil
         messages = []
         contacts = []
         callLogs = []
+        unreadMessageIds = []
         activeCallBanner = nil
-        appendLog("Device unpaired and Keychain cleared.")
+        isLiveActivityActive = false
+        applyAppBadgeCount()
+        appendLog("Device unpaired, cache and Keychain cleared.")
     }
 
     public func reconnect() {
@@ -225,8 +305,10 @@ public final class BridgeCoordinator: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.connectionState = state
+                self.refreshLiveActivityIfRunning()
                 if state == .encrypted {
                     self.syncAll()
+                    self.probeAndroidAudio()
                 }
             }
         }
@@ -254,6 +336,14 @@ public final class BridgeCoordinator: ObservableObject {
             }
         }
 
+        callKitManager.onAnswerRequested = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, let data = try? OutgoingBridgeCommand.answerCall() else { return }
+                self.bleManager.sendEncryptedJson(data)
+                self.appendLog("Sent answer_call command to Android.")
+            }
+        }
+
         callKitManager.onRejectRequested = { [weak self] in
             Task { @MainActor [weak self] in
                 self?.rejectIncomingCall()
@@ -262,7 +352,33 @@ public final class BridgeCoordinator: ObservableObject {
 
         callKitManager.onCallAnswered = { [weak self] number in
             Task { @MainActor [weak self] in
-                self?.appendLog("CallKit answered call from \(number). Use Android phone or BT HFP for audio.")
+                self?.appendLog("CallKit answered call from \(number).")
+            }
+        }
+
+        callKitManager.onAudioSessionActivated = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isAudioSessionActive = true
+                if let ready = self.pendingAudioReady {
+                    self.startAudioBridge(ready)
+                }
+            }
+        }
+
+        callKitManager.onAudioSessionDeactivated = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isAudioSessionActive = false
+                self.pendingAudioReady = nil
+                self.audioClient.stop()
+                self.isAudioStreaming = false
+            }
+        }
+
+        audioClient.onLog = { [weak self] line in
+            Task { @MainActor [weak self] in
+                self?.appendLog(line)
             }
         }
 
@@ -310,10 +426,17 @@ public final class BridgeCoordinator: ObservableObject {
         switch message {
         case .status(let status):
             bridgeStatus = status
+            refreshLiveActivityIfRunning()
 
         case .smsReceived(let sms):
             if !messages.contains(where: { $0.id == sms.id }) {
                 messages.append(sms)
+                if !sms.isOutgoing {
+                    unreadMessageIds.insert(sms.id)
+                    applyAppBadgeCount()
+                }
+                persistCache()
+                refreshLiveActivityIfRunning()
             }
             if autoCopyOtp, let otp = sms.extractedOtp {
                 UIPasteboard.general.string = otp
@@ -327,6 +450,7 @@ public final class BridgeCoordinator: ObservableObject {
             if done {
                 mergeSyncedMessages(incomingSmsBuffer)
                 incomingSmsBuffer.removeAll()
+                persistCache()
                 appendLog("Synced \(messages.count) SMS messages.")
             }
 
@@ -335,6 +459,7 @@ public final class BridgeCoordinator: ObservableObject {
             if done {
                 contacts = incomingContactsBuffer
                 incomingContactsBuffer.removeAll()
+                persistCache()
                 appendLog("Synced \(contacts.count) contacts.")
             }
 
@@ -344,6 +469,7 @@ public final class BridgeCoordinator: ObservableObject {
                 callLogs = incomingCallLogBuffer
                 incomingCallLogBuffer.removeAll()
                 isSyncing = false
+                persistCache()
                 appendLog("Synced \(callLogs.count) call log entries.")
             }
 
@@ -369,15 +495,78 @@ public final class BridgeCoordinator: ObservableObject {
             lastSmsAck = ack
             if !ack.ok {
                 messages.removeAll { $0.id == ack.reqId }
+                persistCache()
                 appendLog("SMS send failed: \(ack.error ?? "unknown error")")
             } else {
+                persistCache()
                 appendLog("SMS sent successfully.")
             }
             pendingSmsDrafts.removeValue(forKey: ack.reqId)
 
+        case .audioReady(let info):
+            pendingAudioReady = info
+            if isAudioSessionActive {
+                startAudioBridge(info)
+            } else {
+                appendLog("Android call audio ready (\(info.host):\(info.port)); waiting for CallKit session.")
+            }
+
+        case .audioStopped:
+            pendingAudioReady = nil
+            audioClient.stop()
+            isAudioStreaming = false
+            appendLog("Call audio bridge stopped.")
+
+        case .audioCapabilities(let caps):
+            audioCapabilities = caps
+            appendLog("Android audio: daemon=\(caps.daemonRunning ? "ON" : "OFF") (\(caps.detail))")
+
         case .unknown(let type):
             appendLog("Ignored unknown message type: \(type)")
         }
+    }
+
+    private func startAudioBridge(_ info: AudioReadyInfo) {
+        audioClient.start(host: info.host, port: info.port, sessionTokenBase64: info.sessionToken)
+        isAudioStreaming = true
+    }
+
+    private func persistCache() {
+        cacheStore.save(
+            CachedBridgeSnapshot(
+                messages: messages,
+                contacts: contacts,
+                callLogs: callLogs,
+                unreadMessageIds: unreadMessageIds
+            )
+        )
+    }
+
+    private func applyAppBadgeCount() {
+        UNUserNotificationCenter.current().setBadgeCount(unreadCount) { _ in }
+    }
+
+    private func buildSimSummary() -> String {
+        guard let sims = bridgeStatus?.sims, !sims.isEmpty else { return "" }
+        return sims.map { $0.carrier.isEmpty ? "SIM \($0.slot + 1)" : $0.carrier }.joined(separator: " • ")
+    }
+
+    private func refreshLiveActivityIfRunning() {
+        guard liveActivityManager.isRunning else {
+            isLiveActivityActive = false
+            return
+        }
+        let deviceName = bridgeStatus?.deviceName ?? identity?.deviceName ?? "Android Phone"
+        liveActivityManager.startOrUpdate(
+            deviceName: deviceName,
+            isConnected: connectionState.isConnected,
+            isEncrypted: connectionState.isEncrypted,
+            battery: bridgeStatus?.battery ?? -1,
+            isCharging: bridgeStatus?.charging ?? false,
+            simSummary: buildSimSummary(),
+            unreadCount: unreadCount
+        )
+        isLiveActivityActive = true
     }
 
     private func mergeSyncedMessages(_ synced: [SmsMessageItem]) {

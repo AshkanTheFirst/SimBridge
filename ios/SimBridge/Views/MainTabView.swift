@@ -22,6 +22,7 @@ struct MainTabView: View {
                     .tabItem {
                         Label("پیامک‌ها", systemImage: "message.fill")
                     }
+                    .badge(coordinator.unreadCount)
                     .tag(1)
 
                 CallsAndContactsView { phone in

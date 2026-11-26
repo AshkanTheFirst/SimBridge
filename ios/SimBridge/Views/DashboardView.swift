@@ -151,6 +151,30 @@ struct DashboardView: View {
                 Label("تست اعلان تماس CallKit", systemImage: "phone.badge.waveform")
             }
 
+            Button {
+                coordinator.toggleLiveActivity()
+            } label: {
+                Label(
+                    coordinator.isLiveActivityActive ? "توقف Live Activity / Dynamic Island" : "فعال‌سازی Live Activity / Dynamic Island",
+                    systemImage: "capsule.portrait.tophalf.filled"
+                )
+            }
+
+            Button {
+                coordinator.probeAndroidAudio()
+            } label: {
+                HStack {
+                    Label("بررسی صدای تماس (فاز ۲)", systemImage: "waveform")
+                    Spacer()
+                    if let caps = coordinator.audioCapabilities {
+                        Text(caps.daemonRunning ? "آماده" : "غیرفعال")
+                            .font(.caption)
+                            .foregroundStyle(caps.daemonRunning ? .green : .orange)
+                    }
+                }
+            }
+            .disabled(!coordinator.connectionState.isEncrypted)
+
             if coordinator.identity != nil {
                 Button {
                     showScanner = true

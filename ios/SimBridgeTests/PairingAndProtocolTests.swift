@@ -1,5 +1,8 @@
 import XCTest
 @testable import SimBridge
+#if canImport(SimBridgeShared)
+import SimBridgeShared
+#endif
 
 final class PairingAndProtocolTests: XCTestCase {
     func testParseValidPairingUri() throws {
@@ -63,5 +66,42 @@ final class PairingAndProtocolTests: XCTestCase {
         XCTAssertEqual(OTPExtractor.extract(from: "بانک ملت: رمز پویا ۴۸۲۹۱۵ جهت خرید اینترنتی"), "482915")
         XCTAssertEqual(OTPExtractor.extract(from: "Your verification code is 739201"), "739201")
         XCTAssertNil(OTPExtractor.extract(from: "سلام ساعت ۵ میام پیشت"))
+    }
+
+    func testImaAdpcmRoundTripExactCount() {
+        let samples: [Int16] = (0..<320).map { Int16((($0 * 137) % 12000) - 6000) }
+        let encoded = ImaAdpcm.encode(samples)
+        XCTAssertLessThan(encoded.count, samples.count * 2)
+        let decoded = ImaAdpcm.decode(encoded)
+        XCTAssertEqual(decoded.count, samples.count)
+        for i in samples.indices {
+            XCTAssertLessThan(abs(Int(samples[i]) - Int(decoded[i])), 1500)
+        }
+    }
+
+    func testPersistentCacheRoundTrip() {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("SimBridgeTest-\(UUID().uuidString)")
+        let store = BridgeCacheStore(directory: tempDir)
+        let sms = SmsMessageItem(
+            id: "m1",
+            address: "09120000000",
+            body: "کد تایید: 123456",
+            timestamp: 1700000000000,
+            isOutgoing: false,
+            simSlot: 0,
+            contactName: "Test"
+        )
+        let snapshot = CachedBridgeSnapshot(
+            messages: [sms],
+            contacts: [ContactItem(id: "c1", name: "Test", phones: ["09120000000"])],
+            callLogs: [],
+            unreadMessageIds: ["m1"]
+        )
+        store.save(snapshot)
+        let loaded = store.load()
+        XCTAssertEqual(loaded.messages, [sms])
+        XCTAssertEqual(loaded.unreadMessageIds, ["m1"])
+        store.clear()
+        try? FileManager.default.removeItem(at: tempDir)
     }
 }

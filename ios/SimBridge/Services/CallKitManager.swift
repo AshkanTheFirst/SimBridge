@@ -1,3 +1,4 @@
+import AVFoundation
 import CallKit
 import Foundation
 
@@ -10,11 +11,14 @@ public final class CallKitManager: NSObject {
     private var activeNumber: String?
     private var isAnsweredLocally = false
 
+    public var onAnswerRequested: (() -> Void)?
     public var onRejectRequested: (() -> Void)?
     public var onCallAnswered: ((String) -> Void)?
     public var onCallEnded: (() -> Void)?
     public var onCallKitError: ((String) -> Void)?
     public var onIncomingCallFallback: ((_ number: String, _ displayName: String?) -> Void)?
+    public var onAudioSessionActivated: (() -> Void)?
+    public var onAudioSessionDeactivated: (() -> Void)?
 
     public override init() {
         let config = CXProviderConfiguration()
@@ -149,10 +153,27 @@ extension CallKitManager: CXProviderDelegate {
             }
             self.isAnsweredLocally = true
             let number = self.activeNumber ?? ""
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP])
+            try? session.setPreferredSampleRate(16000)
+            try? session.setPreferredIOBufferDuration(0.02)
             DispatchQueue.main.async {
+                self.onAnswerRequested?()
                 self.onCallAnswered?(number)
             }
             action.fulfill()
+        }
+    }
+
+    public func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
+        DispatchQueue.main.async {
+            self.onAudioSessionActivated?()
+        }
+    }
+
+    public func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
+        DispatchQueue.main.async {
+            self.onAudioSessionDeactivated?()
         }
     }
 

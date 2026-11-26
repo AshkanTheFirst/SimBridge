@@ -250,6 +250,19 @@ class TelephonyHelper(private val context: Context) {
         }
     }
 
+    fun acceptIncomingCall(): Boolean {
+        val tm = context.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager ?: return false
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            @Suppress("DEPRECATION")
+            runCatching {
+                tm.acceptRingingCall()
+                true
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+    }
+
     private fun getSmsManager(subId: Int?): SmsManager {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val base = context.getSystemService(SmsManager::class.java)

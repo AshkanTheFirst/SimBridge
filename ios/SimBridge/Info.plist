@@ -41,9 +41,14 @@
 	<string>SimBridge uses Bluetooth Low Energy to communicate with your paired Android device.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>SimBridge uses the camera to scan the pairing QR code displayed on your Android device.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>SimBridge uses the microphone during active bridged phone calls.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>bluetooth-central</string>
+		<string>audio</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict>
