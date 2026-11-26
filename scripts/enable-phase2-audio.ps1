@@ -29,8 +29,8 @@ if ([string]::IsNullOrWhiteSpace($apkPath)) {
 
 Write-Host "[*] APK Path: $apkPath"
 Write-Host "[*] Launching CallAudioShellDaemon (UID 2000)..."
-& $adb shell "pkill -f CallAudioShellDaemon >/dev/null 2>&1 || true; export CLASSPATH=$apkPath; app_process / com.simbridge.app.audio.CallAudioShellDaemon </dev/null >/data/local/tmp/simbridge_audio.log 2>&1 &"
-Start-Sleep -Seconds 2
+& $adb shell "pkill -f '[C]allAudioShellDaemon' >/dev/null 2>&1 || true; CLASSPATH=$apkPath app_process / com.simbridge.app.audio.CallAudioShellDaemon </dev/null >/data/local/tmp/simbridge_audio.log 2>&1 & sleep 1"
+Start-Sleep -Seconds 1
 & $adb shell "cat /data/local/tmp/simbridge_audio.log; ps -A | grep app_process"
 
 Write-Host "[OK] Phase 2 call audio helper is running on 127.0.0.1:29771. You can unplug USB now!" -ForegroundColor Green

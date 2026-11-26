@@ -1,6 +1,18 @@
 package com.simbridge.app.audio
 
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
 import android.util.Base64
+import android.util.Log
+import androidx.core.content.ContextCompat
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.net.Inet4Address
@@ -26,12 +38,17 @@ data class AudioDaemonStatus(
 )
 
 /**
- * Bridges encrypted Wi-Fi TCP audio frames from iOS to the local CallAudioShellDaemon (127.0.0.1:29771).
+ * Bridges encrypted Wi-Fi TCP audio frames from iOS to either CallAudioShellDaemon (if capable)
+ * or an in-app speakerphone AudioRecord/AudioTrack bridge using RECORD_AUDIO permission.
  */
 class WiFiAudioServer(
+    private val context: Context,
     private val onStatusLog: (String) -> Unit
 ) {
     companion object {
+        private const val TAG = "SimBridgeAudio"
+        private const val SAMPLE_RATE = 16000
+        private const val FRAME_SAMPLES = 320
         private const val DIR_C2S: Byte = 0x01
         private const val DIR_S2C: Byte = 0x02
     }
@@ -40,11 +57,31 @@ class WiFiAudioServer(
     private var serverSocket: ServerSocket? = null
     private var iosSocket: Socket? = null
     private var daemonSocket: Socket? = null
+    private var inAppRecord: AudioRecord? = null
+    private var inAppTrack: AudioTrack? = null
+    private var savedSpeakerphone: Boolean? = null
+
+    fun isSessionActive(): Boolean = active.get()
 
     fun probeDaemon(): AudioDaemonStatus {
+        val daemonProbe = probeShellDaemonOnly()
+        if (daemonProbe != null && !daemonProbe.startsWith("NONE|")) {
+            return AudioDaemonStatus(true, "ADB: $daemonProbe")
+        }
+        val inAppLabel = probeInAppAudioLabel()
+        if (inAppLabel != null) {
+            return AudioDaemonStatus(true, "داخلی ($inAppLabel | اسپیکرفون)")
+        }
+        if (daemonProbe != null) {
+            return AudioDaemonStatus(false, "سرویس صوتی آماده نیست ($daemonProbe)")
+        }
+        return AudioDaemonStatus(false, "مجوز میکروفون (RECORD_AUDIO) داده نشده است")
+    }
+
+    private fun probeShellDaemonOnly(): String? {
         return runCatching {
             Socket("127.0.0.1", CallAudioShellDaemon.PORT).use { sock ->
-                sock.soTimeout = 2000
+                sock.soTimeout = 1500
                 val out = DataOutputStream(sock.getOutputStream())
                 val inp = DataInputStream(sock.getInputStream())
                 val cmd = "PROBE".toByteArray(Charsets.UTF_8)
@@ -57,15 +94,18 @@ class WiFiAudioServer(
                 val respLen = inp.readInt()
                 val buf = ByteArray(respLen.coerceIn(0, 4096))
                 inp.readFully(buf)
-                if (respType.toInt() == 0x04) {
-                    AudioDaemonStatus(true, String(buf, Charsets.UTF_8))
-                } else {
-                    AudioDaemonStatus(false, "پاسخ نامعتبر از سرویس صوتی")
-                }
+                if (respType.toInt() == 0x04) String(buf, Charsets.UTF_8) else null
             }
-        }.getOrElse {
-            AudioDaemonStatus(false, "سرویس ADB صوتی فعال نیست")
+        }.getOrNull()
+    }
+
+    private fun probeInAppAudioLabel(): String? {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            return null
         }
+        val (rec, label) = createBestInAppAudioRecord()
+        runCatching { rec?.release() }
+        return if (rec != null) label else null
     }
 
     fun startSession(): AudioSessionInfo? {
@@ -78,15 +118,24 @@ class WiFiAudioServer(
         serverSocket = srv
         active.set(true)
 
+        val daemonProbe = probeShellDaemonOnly()
+        val useShellDaemon = daemonProbe != null && !daemonProbe.startsWith("NONE|")
+        Log.i(TAG, "Starting WiFi audio session host=$host port=${srv.localPort} useShellDaemon=$useShellDaemon")
+
         Thread {
             try {
                 srv.soTimeout = 30000
                 val client = srv.accept()
                 client.tcpNoDelay = true
                 iosSocket = client
-                relayLoops(client, keySpec)
+                if (useShellDaemon) {
+                    relayViaShellDaemon(client, keySpec)
+                } else {
+                    relayInAppSpeakerphone(client, keySpec)
+                }
             } catch (t: Throwable) {
                 if (active.get()) {
+                    Log.w(TAG, "Audio relay error: ${t.localizedMessage}")
                     onStatusLog("خطا در نشست صوتی وای‌فای: ${t.localizedMessage}")
                 }
             } finally {
@@ -103,6 +152,21 @@ class WiFiAudioServer(
 
     fun stopSession() {
         active.set(false)
+        runCatching { inAppRecord?.stop() }
+        runCatching { inAppRecord?.release() }
+        runCatching { inAppTrack?.stop() }
+        runCatching { inAppTrack?.release() }
+        inAppRecord = null
+        inAppTrack = null
+
+        savedSpeakerphone?.let { prev ->
+            runCatching {
+                val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                am?.isSpeakerphoneOn = prev
+            }
+            savedSpeakerphone = null
+        }
+
         runCatching { daemonSocket?.close() }
         runCatching { iosSocket?.close() }
         runCatching { serverSocket?.close() }
@@ -111,7 +175,144 @@ class WiFiAudioServer(
         serverSocket = null
     }
 
-    private fun relayLoops(iosSock: Socket, key: SecretKeySpec) {
+    private fun relayInAppSpeakerphone(iosSock: Socket, key: SecretKeySpec) {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (am != null && savedSpeakerphone == null) {
+            savedSpeakerphone = am.isSpeakerphoneOn
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = true
+        }
+
+        val (rec, recLabel) = createBestInAppAudioRecord()
+        val trk = createInAppAudioTrack()
+        inAppRecord = rec
+        inAppTrack = trk
+        Log.i(TAG, "In-app speakerphone audio started: rec=$recLabel trk=${trk != null}")
+
+        val iOut = DataOutputStream(iosSock.getOutputStream())
+        val iIn = DataInputStream(iosSock.getInputStream())
+
+        runCatching { trk?.play() }
+
+        val downlinkThread = if (rec != null) {
+            Thread {
+                val buf = ShortArray(FRAME_SAMPLES)
+                var txCounter = 0L
+                try {
+                    rec.startRecording()
+                    while (active.get()) {
+                        val read = rec.read(buf, 0, buf.size)
+                        if (read > 0) {
+                            val slice = if (read == buf.size) buf else buf.copyOf(read)
+                            val adpcm = ImaAdpcm.encode(slice, slice.size)
+                            txCounter += 1L
+                            val enc = gcmEncrypt(key, DIR_S2C, txCounter, adpcm)
+                            synchronized(iOut) {
+                                iOut.writeShort(enc.size)
+                                iOut.write(enc)
+                                iOut.flush()
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }.also { it.start() }
+        } else {
+            null
+        }
+
+        var lastRxCounter = 0L
+        while (active.get()) {
+            val frameLen = iIn.readUnsignedShort()
+            if (frameLen < 9 + 16 || frameLen > 8192) break
+            val frame = ByteArray(frameLen)
+            iIn.readFully(frame)
+            if (frame[0] != DIR_C2S) continue
+
+            val counter = ByteBuffer.wrap(frame, 1, 8).long
+            if (counter <= lastRxCounter) continue
+            val plain = gcmDecrypt(key, DIR_C2S, counter, frame.copyOfRange(9, frame.size)) ?: continue
+            lastRxCounter = counter
+
+            val pcm = ImaAdpcm.decode(plain)
+            if (pcm.isNotEmpty()) {
+                trk?.write(pcm, 0, pcm.size)
+            }
+        }
+        downlinkThread?.interrupt()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun createBestInAppAudioRecord(): Pair<AudioRecord?, String> {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            return null to "NO_PERM"
+        }
+        val minBuf = AudioRecord.getMinBufferSize(
+            SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(FRAME_SAMPLES * 4)
+
+        val candidates = listOf(
+            MediaRecorder.AudioSource.VOICE_CALL to "VOICE_CALL",
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION to "VOICE_COMM",
+            MediaRecorder.AudioSource.VOICE_RECOGNITION to "VOICE_REC",
+            MediaRecorder.AudioSource.MIC to "MIC"
+        )
+        for ((src, label) in candidates) {
+            val rec = runCatching {
+                AudioRecord(
+                    src,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf
+                )
+            }.getOrNull()
+            if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED) {
+                return rec to label
+            }
+            runCatching { rec?.release() }
+        }
+        return null to "NONE"
+    }
+
+    private fun createInAppAudioTrack(): AudioTrack? {
+        val minBuf = AudioTrack.getMinBufferSize(
+            SAMPLE_RATE,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(FRAME_SAMPLES * 4)
+
+        val track = runCatching {
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(SAMPLE_RATE)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(minBuf)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+        }.getOrNull()
+
+        return if (track != null && track.state == AudioTrack.STATE_INITIALIZED) {
+            track
+        } else {
+            runCatching { track?.release() }
+            null
+        }
+    }
+
+    private fun relayViaShellDaemon(iosSock: Socket, key: SecretKeySpec) {
         val dSock = Socket("127.0.0.1", CallAudioShellDaemon.PORT).apply { tcpNoDelay = true }
         daemonSocket = dSock
 
@@ -120,7 +321,6 @@ class WiFiAudioServer(
         val iOut = DataOutputStream(iosSock.getOutputStream())
         val iIn = DataInputStream(iosSock.getInputStream())
 
-        // Start audio capture/playback inside shell daemon
         val startCmd = "START".toByteArray(Charsets.UTF_8)
         synchronized(dOut) {
             dOut.writeByte(0x01)
@@ -129,7 +329,6 @@ class WiFiAudioServer(
             dOut.flush()
         }
 
-        // Thread 1: Daemon downlink -> encrypt -> iOS
         val downlinkThread = Thread {
             var txCounter = 0L
             try {
@@ -154,7 +353,6 @@ class WiFiAudioServer(
         }
         downlinkThread.start()
 
-        // Thread 2 (current): iOS uplink -> decrypt -> Daemon
         var lastRxCounter = 0L
         while (active.get()) {
             val frameLen = iIn.readUnsignedShort()

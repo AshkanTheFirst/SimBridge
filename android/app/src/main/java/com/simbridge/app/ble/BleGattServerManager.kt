@@ -17,10 +17,13 @@ import android.bluetooth.le.AdvertiseSettings
 import android.bluetooth.le.BluetoothLeAdvertiser
 import android.content.Context
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelUuid
 import android.util.Log
 import com.simbridge.app.crypto.CryptoSession
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
@@ -59,6 +62,15 @@ class BleGattServerManager(
     private val txLock = Any()
     @Volatile
     private var lastTxStartMs: Long = 0L
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val txWatchdogRunnable = Runnable {
+        if (txInFlight.compareAndSet(true, false)) {
+            Log.w(TAG, "Scheduled TX watchdog recovered stalled frame")
+            drainTxQueue()
+        }
+    }
+    private var preparedWriteBuf = ByteArrayOutputStream()
+    private var advertiseRunning = false
 
     val isConnected: Boolean get() = connectedDevice != null
     val isEncrypted: Boolean get() = session?.isReady == true
@@ -87,15 +99,18 @@ class BleGattServerManager(
                 onConnectionStateChanged(true, false, device.address, negotiatedMtu)
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 Log.i(TAG, "Disconnected: ${device.address}")
+                mainHandler.removeCallbacks(txWatchdogRunnable)
                 if (connectedDevice?.address == device.address) {
                     connectedDevice = null
                     notificationsEnabled = false
                     session = null
                     reassembler.reset()
+                    preparedWriteBuf.reset()
                     txQueue.clear()
                     txInFlight.set(false)
                     onConnectionStateChanged(false, false, null, 23)
                 }
+                mainHandler.post { restartAdvertising() }
             }
         }
 
@@ -135,15 +150,43 @@ class BleGattServerManager(
             value: ByteArray?
         ) {
             if (responseNeeded) {
-                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+                gattServer?.sendResponse(
+                    device,
+                    requestId,
+                    BluetoothGatt.GATT_SUCCESS,
+                    if (preparedWrite) offset else 0,
+                    if (preparedWrite) value else null
+                )
             }
             if (characteristic.uuid != RX_CHAR_UUID || value == null) return
 
+            if (preparedWrite) {
+                if (offset == 0) preparedWriteBuf.reset()
+                preparedWriteBuf.write(value)
+                return
+            }
+
+            Log.i(TAG, "RX write len=${value.size}")
             val assembled = reassembler.feed(value) ?: return
             handleEnvelope(assembled)
         }
 
+        override fun onExecuteWrite(device: BluetoothDevice, requestId: Int, execute: Boolean) {
+            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+            if (execute) {
+                val bytes = preparedWriteBuf.toByteArray()
+                preparedWriteBuf.reset()
+                if (bytes.isNotEmpty()) {
+                    val assembled = reassembler.feed(bytes) ?: return
+                    handleEnvelope(assembled)
+                }
+            } else {
+                preparedWriteBuf.reset()
+            }
+        }
+
         override fun onNotificationSent(device: BluetoothDevice, status: Int) {
+            mainHandler.removeCallbacks(txWatchdogRunnable)
             txInFlight.set(false)
             drainTxQueue()
         }
@@ -182,6 +225,16 @@ class BleGattServerManager(
         } ?: return false
 
         advertiser = btAdapter.bluetoothLeAdvertiser
+        restartAdvertising()
+        return true
+    }
+
+    private fun restartAdvertising() {
+        val btAdapter = adapter ?: return
+        if (!btAdapter.isEnabled || gattServer == null) return
+        val adv = advertiser ?: btAdapter.bluetoothLeAdvertiser?.also { advertiser = it } ?: return
+        runCatching { adv.stopAdvertising(advertiseCallback) }
+
         val settings = AdvertiseSettings.Builder()
             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
             .setConnectable(true)
@@ -198,11 +251,17 @@ class BleGattServerManager(
             .setIncludeDeviceName(true)
             .build()
 
-        advertiser?.startAdvertising(settings, data, scanResp, advertiseCallback)
-        return true
+        runCatching {
+            adv.startAdvertising(settings, data, scanResp, advertiseCallback)
+            advertiseRunning = true
+        }.onFailure {
+            Log.e(TAG, "restartAdvertising failed", it)
+        }
     }
 
     fun stop() {
+        mainHandler.removeCallbacks(txWatchdogRunnable)
+        advertiseRunning = false
         runCatching { advertiser?.stopAdvertising(advertiseCallback) }
         runCatching { gattServer?.close() }
         advertiser = null
@@ -211,6 +270,7 @@ class BleGattServerManager(
         connectedDevice = null
         notificationsEnabled = false
         session = null
+        preparedWriteBuf.reset()
         txQueue.clear()
         txInFlight.set(false)
     }
@@ -273,7 +333,7 @@ class BleGattServerManager(
         if (!notificationsEnabled) return
 
         // Watchdog: recover if a BLE stack callback is lost on Huawei EMUI
-        if (txInFlight.get() && System.currentTimeMillis() - lastTxStartMs > 2000L) {
+        if (txInFlight.get() && System.currentTimeMillis() - lastTxStartMs > 450L) {
             Log.w(TAG, "TX watchdog reset stale txInFlight")
             txInFlight.set(false)
         }
@@ -281,6 +341,7 @@ class BleGattServerManager(
 
         val next = txQueue.poll()
         if (next == null) {
+            mainHandler.removeCallbacks(txWatchdogRunnable)
             txInFlight.set(false)
             return
         }
@@ -297,7 +358,11 @@ class BleGattServerManager(
 
         if (!ok) {
             Log.w(TAG, "notifyCharacteristicChanged failed")
+            mainHandler.removeCallbacks(txWatchdogRunnable)
             txInFlight.set(false)
+        } else {
+            mainHandler.removeCallbacks(txWatchdogRunnable)
+            mainHandler.postDelayed(txWatchdogRunnable, 450L)
         }
     }
 

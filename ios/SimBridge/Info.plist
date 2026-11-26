@@ -43,6 +43,8 @@
 	<string>SimBridge uses the camera to scan the pairing QR code displayed on your Android device.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>SimBridge uses the microphone during active bridged phone calls.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>SimBridge connects to your paired Android device over local Wi-Fi or hotspot for encrypted call audio.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>UIBackgroundModes</key>

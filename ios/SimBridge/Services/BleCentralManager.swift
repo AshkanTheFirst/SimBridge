@@ -231,7 +231,8 @@ public final class BleCentralManager: NSObject {
         // Cap per-chunk GATT write to ATT_MTU - 3 (via withoutResponse max) so Android
         // never receives CoreBluetooth Prepare/Execute Writes (preparedWrite=true).
         let maxGattWrite = peripheral.maximumWriteValueLength(for: .withoutResponse)
-        let chunkPayload = max(16, min(maxGattWrite - ChunkFramer.headerSize, 240))
+        let safeWriteLimit = maxGattWrite >= 20 ? maxGattWrite : 20
+        let chunkPayload = max(16, min(safeWriteLimit - ChunkFramer.headerSize, 180))
         negotiatedChunkPayloadSize = chunkPayload
 
         let msgId = msgIdCounter

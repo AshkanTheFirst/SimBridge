@@ -134,7 +134,7 @@ class SimBridgeService : Service() {
         createNotificationChannel()
         pairingStore = PairingStore(applicationContext)
         telephony = TelephonyHelper(applicationContext)
-        audioServer = WiFiAudioServer { msg ->
+        audioServer = WiFiAudioServer(applicationContext) { msg ->
             _state.value = _state.value.copy(lastEvent = msg)
         }
         registerLiveCallListener()
@@ -293,6 +293,7 @@ class SimBridgeService : Service() {
 
         if (ev == "offhook") {
             scope.launch {
+                if (audioServer.isSessionActive()) return@launch
                 val probe = audioServer.probeDaemon()
                 if (probe.daemonRunning) {
                     val info = audioServer.startSession()
