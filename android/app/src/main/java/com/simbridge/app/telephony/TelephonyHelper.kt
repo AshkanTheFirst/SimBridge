@@ -352,6 +352,7 @@ class TelephonyHelper(private val context: Context) {
                 }
                 context.startActivity(intent)
             }
+            Unit
         }.recoverCatching { err ->
             Log.w("SimBridgeCall", "placeCall failed, trying ACTION_CALL fallback: ${err.message}")
             val intent = Intent(Intent.ACTION_CALL, Uri.fromParts("tel", cleanNumber, null)).apply {
