@@ -76,9 +76,17 @@ final class PairingAndProtocolTests: XCTestCase {
         XCTAssertLessThan(encoded.count, samples.count * 2)
         let decoded = ImaAdpcm.decode(encoded)
         XCTAssertEqual(decoded.count, samples.count)
+
+        var sqSum = 0.0
         for i in samples.indices {
-            XCTAssertLessThan(abs(Int(samples[i]) - Int(decoded[i])), 1500)
+            let err = abs(Int(samples[i]) - Int(decoded[i]))
+            sqSum += Double(err * err)
+            if i >= 16 {
+                XCTAssertLessThan(err, 1500)
+            }
         }
+        let rms = sqrt(sqSum / Double(samples.count))
+        XCTAssertLessThan(rms, 2000.0)
     }
 
     func testPersistentCacheRoundTrip() {

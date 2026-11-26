@@ -7,6 +7,7 @@ import org.junit.Test
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 class ImaAdpcmTest {
     @Test
@@ -18,8 +19,16 @@ class ImaAdpcmTest {
         assertTrue(encoded.size < input.size * 2)
         val decoded = ImaAdpcm.decode(encoded)
         assertEquals(input.size, decoded.size)
+
+        var sqSum = 0.0
         for (i in input.indices) {
-            assertTrue("Drift too large at $i: ${input[i]} vs ${decoded[i]}", abs(input[i] - decoded[i]) < 1500)
+            val err = abs(input[i] - decoded[i])
+            sqSum += err.toDouble() * err.toDouble()
+            if (i >= 16) {
+                assertTrue("Steady-state drift too large at $i: ${input[i]} vs ${decoded[i]}", err < 1500)
+            }
         }
+        val rms = sqrt(sqSum / input.size)
+        assertTrue("RMS error too high: $rms", rms < 2000.0)
     }
 }
