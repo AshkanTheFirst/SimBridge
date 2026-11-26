@@ -10,6 +10,8 @@ public final class CallKitManager: NSObject {
     private var activeCallUUID: UUID?
     private var activeNumber: String?
     private var isAnsweredLocally = false
+    public private(set) var isCallKitUnavailable = false
+    private var didLogUnavailable = false
 
     public var onAnswerRequested: (() -> Void)?
     public var onRejectRequested: (() -> Void)?
@@ -80,6 +82,13 @@ public final class CallKitManager: NSObject {
 
     private func reportIncomingCallInternal(number: String, displayName: String?) {
         let cleanNumber = number.isEmpty ? "Unknown" : number
+        if isCallKitUnavailable {
+            DispatchQueue.main.async {
+                self.onIncomingCallFallback?(cleanNumber, displayName)
+            }
+            return
+        }
+
         let handleType: CXHandle.HandleType = cleanNumber.contains(where: { $0.isNumber }) ? .phoneNumber : .generic
 
         if let existingUUID = activeCallUUID {
@@ -95,7 +104,7 @@ public final class CallKitManager: NSObject {
                 return
             }
             provider.reportCall(with: existingUUID, endedAt: Date(), reason: .remoteEnded)
-            clearActiveCall()
+            clearActiveCall(notifyEnd: false)
         }
 
         let uuid = UUID()
@@ -114,26 +123,44 @@ public final class CallKitManager: NSObject {
 
         provider.reportNewIncomingCall(with: uuid, update: update) { error in
             if let error {
+                let nsErr = error as NSError
                 let desc = error.localizedDescription
+                var shouldLogUnavailable = false
                 self.stateQueue.async {
                     if self.activeCallUUID == uuid {
-                        self.clearActiveCall()
+                        self.clearActiveCall(notifyEnd: false)
                     }
-                }
-                DispatchQueue.main.async {
-                    self.onCallKitError?("CallKit failed: \(desc)")
-                    self.onIncomingCallFallback?(cleanNumber, displayName)
+                    if nsErr.domain.hasPrefix("com.apple.CallKit.error") && (nsErr.code == 0 || nsErr.code == 1) {
+                        self.isCallKitUnavailable = true
+                        if !self.didLogUnavailable {
+                            self.didLogUnavailable = true
+                            shouldLogUnavailable = true
+                        }
+                    } else {
+                        shouldLogUnavailable = true
+                    }
+                    DispatchQueue.main.async {
+                        if shouldLogUnavailable {
+                            let msg = self.isCallKitUnavailable
+                                ? "CallKit روی این دستگاه غیرفعال است (مدل CH/A)؛ اعلان جایگزین فعال شد."
+                                : "CallKit failed: \(desc)"
+                            self.onCallKitError?(msg)
+                        }
+                        self.onIncomingCallFallback?(cleanNumber, displayName)
+                    }
                 }
             }
         }
     }
 
-    private func clearActiveCall() {
+    private func clearActiveCall(notifyEnd: Bool = true) {
         activeCallUUID = nil
         activeNumber = nil
         isAnsweredLocally = false
-        DispatchQueue.main.async {
-            self.onCallEnded?()
+        if notifyEnd {
+            DispatchQueue.main.async {
+                self.onCallEnded?()
+            }
         }
     }
 }

@@ -11,9 +11,11 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
 
     public static let replyActionId = "REPLY_SMS"
     public static let copyOtpActionId = "COPY_OTP"
+    public static let answerCallActionId = "ANSWER_CALL"
     public static let rejectCallActionId = "REJECT_CALL"
 
     public var onQuickReply: ((_ address: String, _ body: String, _ simSlot: Int) -> Void)?
+    public var onAnswerCall: (() -> Void)?
     public var onRejectCall: (() -> Void)?
     public var onOtpCopied: ((_ otp: String) -> Void)?
 
@@ -37,6 +39,11 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
             title: "کپی کد",
             options: []
         )
+        let answerCallAction = UNNotificationAction(
+            identifier: Self.answerCallActionId,
+            title: "پاسخ",
+            options: [.foreground]
+        )
         let rejectCallAction = UNNotificationAction(
             identifier: Self.rejectCallActionId,
             title: "رد تماس",
@@ -55,7 +62,7 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
         )
         let callCategory = UNNotificationCategory(
             identifier: Self.callCategoryId,
-            actions: [rejectCallAction],
+            actions: [answerCallAction, rejectCallAction],
             intentIdentifiers: []
         )
 
@@ -95,6 +102,11 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
                     UIPasteboard.general.string = otp
                     self.onOtpCopied?(otp)
                 }
+            }
+
+        case Self.answerCallActionId:
+            DispatchQueue.main.async {
+                self.onAnswerCall?()
             }
 
         case Self.rejectCallActionId:
@@ -159,6 +171,7 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
         content.body = (name?.isEmpty == false) ? "\(name!) (\(number))" : number
         content.sound = .default
         content.categoryIdentifier = Self.callCategoryId
+        content.interruptionLevel = .timeSensitive
 
         let request = UNNotificationRequest(
             identifier: "incoming-call-active",
@@ -166,6 +179,10 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
             trigger: nil
         )
         UNUserNotificationCenter.current().add(request)
+    }
+
+    public func clearIncomingCallNotification() {
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["incoming-call-active"])
     }
 
     public func postMissedCallNotification(number: String, name: String?) {

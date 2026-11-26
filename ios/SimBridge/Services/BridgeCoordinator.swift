@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import SwiftUI
 import UIKit
@@ -18,6 +19,14 @@ public struct ActiveCallBanner: Equatable {
     public let number: String
     public let name: String?
     public let state: String
+    public let isTest: Bool
+
+    public init(number: String, name: String?, state: String, isTest: Bool = false) {
+        self.number = number
+        self.name = name
+        self.state = state
+        self.isTest = isTest
+    }
 }
 
 @MainActor
@@ -50,6 +59,8 @@ public final class BridgeCoordinator: ObservableObject {
     private let audioClient = AudioBridgeClient()
     private var pendingAudioReady: AudioReadyInfo?
     private var isAudioSessionActive = false
+    private var usingDirectAudioSession = false
+    private var answeredViaCallKit = false
 
     private var pendingSmsDrafts: [String: SmsMessageItem] = [:]
     private var incomingSmsBuffer: [SmsMessageItem] = []
@@ -198,7 +209,9 @@ public final class BridgeCoordinator: ObservableObject {
 
     public func unpair() {
         bleManager.disconnect()
-        audioClient.stop()
+        deactivateDirectAudioSession()
+        NotificationService.shared.clearIncomingCallNotification()
+        answeredViaCallKit = false
         liveActivityManager.endAll()
         keychain.clear()
         cacheStore.clear()
@@ -272,18 +285,53 @@ public final class BridgeCoordinator: ObservableObject {
         }
     }
 
+    public func answerIncomingCall() {
+        NotificationService.shared.clearIncomingCallNotification()
+        if activeCallBanner?.isTest == true {
+            if let current = activeCallBanner {
+                activeCallBanner = ActiveCallBanner(number: current.number, name: current.name, state: "offhook", isTest: true)
+            }
+            appendLog("Test call answered in Fallback mode.")
+            return
+        }
+        if let data = try? OutgoingBridgeCommand.answerCall() {
+            bleManager.sendEncryptedJson(data)
+            appendLog("Sent answer_call command to Android.")
+        }
+        if let current = activeCallBanner {
+            activeCallBanner = ActiveCallBanner(number: current.number, name: current.name, state: "offhook")
+        }
+        activateDirectAudioSessionIfNeeded()
+    }
+
     public func rejectIncomingCall() {
+        NotificationService.shared.clearIncomingCallNotification()
+        if activeCallBanner?.isTest == true {
+            activeCallBanner = nil
+            appendLog("Test call ended.")
+            return
+        }
         if let data = try? OutgoingBridgeCommand.rejectCall() {
             bleManager.sendEncryptedJson(data)
             appendLog("Sent reject_call command to Android.")
         }
         callKitManager.endActiveCallLocally()
+        if usingDirectAudioSession {
+            deactivateDirectAudioSession()
+        }
+        answeredViaCallKit = false
         activeCallBanner = nil
     }
 
     public func triggerTestCallKit() {
+        if callKitManager.isCallKitUnavailable {
+            activeCallBanner = ActiveCallBanner(number: "+989120000000", name: "تست SimBridge", state: "ringing", isTest: true)
+            NotificationService.shared.postIncomingCallNotification(number: "+989120000000", name: "تست SimBridge")
+            appendLog("Triggered Fallback incoming call test (CH/A mode).")
+            return
+        }
         callKitManager.simulateIncomingCall()
-        appendLog("Triggered local CallKit incoming call test.")
+        appendLog("Triggered local incoming call test.")
     }
 
     public func refreshNotificationStatus() {
@@ -355,7 +403,9 @@ public final class BridgeCoordinator: ObservableObject {
 
         callKitManager.onCallAnswered = { [weak self] number in
             Task { @MainActor [weak self] in
-                self?.appendLog("CallKit answered call from \(number).")
+                guard let self else { return }
+                self.answeredViaCallKit = true
+                self.appendLog("CallKit answered call from \(number).")
             }
         }
 
@@ -373,6 +423,8 @@ public final class BridgeCoordinator: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isAudioSessionActive = false
+                self.usingDirectAudioSession = false
+                self.answeredViaCallKit = false
                 self.pendingAudioReady = nil
                 self.audioClient.stop()
                 self.isAudioStreaming = false
@@ -387,7 +439,9 @@ public final class BridgeCoordinator: ObservableObject {
 
         callKitManager.onCallEnded = { [weak self] in
             Task { @MainActor [weak self] in
-                self?.activeCallBanner = nil
+                guard let self else { return }
+                self.answeredViaCallKit = false
+                self.activeCallBanner = nil
             }
         }
 
@@ -397,8 +451,14 @@ public final class BridgeCoordinator: ObservableObject {
             }
         }
 
-        callKitManager.onIncomingCallFallback = { number, displayName in
-            NotificationService.shared.postIncomingCallNotification(number: number, name: displayName)
+        callKitManager.onIncomingCallFallback = { [weak self] number, displayName in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.activeCallBanner == nil {
+                    self.activeCallBanner = ActiveCallBanner(number: number, name: displayName, state: "ringing", isTest: true)
+                    NotificationService.shared.postIncomingCallNotification(number: number, name: displayName)
+                }
+            }
         }
 
         NotificationService.shared.onQuickReply = { [weak self] address, body, simSlot in
@@ -409,6 +469,12 @@ public final class BridgeCoordinator: ObservableObject {
                     return
                 }
                 self.sendSms(to: address, body: body, simSlot: simSlot)
+            }
+        }
+
+        NotificationService.shared.onAnswerCall = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.answerIncomingCall()
             }
         }
 
@@ -483,12 +549,26 @@ public final class BridgeCoordinator: ObservableObject {
                 activeCallBanner = ActiveCallBanner(number: event.number, name: event.name, state: event.state)
                 NotificationService.shared.postIncomingCallNotification(number: event.number, name: event.name)
             case "offhook":
+                NotificationService.shared.clearIncomingCallNotification()
                 activeCallBanner = ActiveCallBanner(number: event.number, name: event.name, state: event.state)
+                if pendingAudioReady != nil && !isAudioSessionActive && !answeredViaCallKit {
+                    activateDirectAudioSessionIfNeeded()
+                }
             case "missed":
+                NotificationService.shared.clearIncomingCallNotification()
                 activeCallBanner = nil
+                if usingDirectAudioSession {
+                    deactivateDirectAudioSession()
+                }
+                answeredViaCallKit = false
                 NotificationService.shared.postMissedCallNotification(number: event.number, name: event.name)
             case "idle":
+                NotificationService.shared.clearIncomingCallNotification()
                 activeCallBanner = nil
+                if usingDirectAudioSession {
+                    deactivateDirectAudioSession()
+                }
+                answeredViaCallKit = false
             default:
                 break
             }
@@ -510,6 +590,9 @@ public final class BridgeCoordinator: ObservableObject {
             pendingAudioReady = info
             if isAudioSessionActive {
                 startAudioBridge(info)
+            } else if !answeredViaCallKit {
+                appendLog("Android call audio ready (\(info.host):\(info.port)); starting direct audio session.")
+                activateDirectAudioSessionIfNeeded()
             } else {
                 appendLog("Android call audio ready (\(info.host):\(info.port)); waiting for CallKit session.")
             }
@@ -518,6 +601,9 @@ public final class BridgeCoordinator: ObservableObject {
             pendingAudioReady = nil
             audioClient.stop()
             isAudioStreaming = false
+            if usingDirectAudioSession {
+                deactivateDirectAudioSession()
+            }
             appendLog("Call audio bridge stopped.")
 
         case .audioCapabilities(let caps):
@@ -532,6 +618,32 @@ public final class BridgeCoordinator: ObservableObject {
     private func startAudioBridge(_ info: AudioReadyInfo) {
         audioClient.start(host: info.host, port: info.port, sessionTokenBase64: info.sessionToken)
         isAudioStreaming = true
+    }
+
+    private func activateDirectAudioSessionIfNeeded() {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP])
+            try session.setPreferredSampleRate(16000)
+            try session.setPreferredIOBufferDuration(0.02)
+            try session.setActive(true)
+            usingDirectAudioSession = true
+            isAudioSessionActive = true
+            if let ready = pendingAudioReady, !isAudioStreaming {
+                startAudioBridge(ready)
+            }
+        } catch {
+            appendLog("Audio session error: \(error.localizedDescription)")
+        }
+    }
+
+    private func deactivateDirectAudioSession() {
+        pendingAudioReady = nil
+        audioClient.stop()
+        isAudioStreaming = false
+        isAudioSessionActive = false
+        usingDirectAudioSession = false
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     private func persistCache() {

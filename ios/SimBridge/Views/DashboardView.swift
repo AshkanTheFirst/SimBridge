@@ -148,7 +148,7 @@ struct DashboardView: View {
             Button {
                 coordinator.triggerTestCallKit()
             } label: {
-                Label("تست اعلان تماس CallKit", systemImage: "phone.badge.waveform")
+                Label("تست اعلان تماس ورودی", systemImage: "phone.badge.waveform")
             }
 
             Button {

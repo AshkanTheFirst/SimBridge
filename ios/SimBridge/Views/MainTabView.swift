@@ -44,16 +44,28 @@ struct MainTabView: View {
     }
 
     private func activeCallHeader(_ call: ActiveCallBanner) -> some View {
-        HStack {
+        HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(call.state == "ringing" ? "تماس ورودی در اندروید" : "تماس فعال")
+                Text(headerTitle(for: call))
                     .font(.caption.bold())
                 Text(call.name?.isEmpty == false ? "\(call.name!) (\(call.number))" : call.number)
                     .font(.subheadline)
             }
             Spacer()
             if call.state == "ringing" {
+                Button("پاسخ") {
+                    coordinator.answerIncomingCall()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.green)
+
                 Button("رد تماس") {
+                    coordinator.rejectIncomingCall()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+            } else if call.state == "offhook" {
+                Button("پایان تماس") {
                     coordinator.rejectIncomingCall()
                 }
                 .buttonStyle(.borderedProminent)
@@ -62,6 +74,16 @@ struct MainTabView: View {
         }
         .padding(.horizontal)
         .padding(.vertical, 10)
-        .background(Color.green.opacity(0.15))
+        .background(call.state == "offhook" ? Color.blue.opacity(0.15) : Color.green.opacity(0.15))
+    }
+
+    private func headerTitle(for call: ActiveCallBanner) -> String {
+        if call.state == "ringing" {
+            return call.isTest ? "تست تماس ورودی (حالت جایگزین)" : "تماس ورودی در اندروید"
+        }
+        if call.isTest {
+            return "تست تماس فعال"
+        }
+        return coordinator.isAudioStreaming ? "تماس فعال (انتقال صدا برقرار است)" : "تماس فعال در اندروید"
     }
 }
