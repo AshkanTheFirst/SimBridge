@@ -1,19 +1,34 @@
 package com.simbridge.app.telephony
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Bundle
 import android.provider.CallLog
 import android.provider.ContactsContract
 import android.provider.Telephony
+import android.telecom.PhoneAccountHandle
 import android.telecom.TelecomManager
 import android.telephony.SmsManager
 import android.telephony.SubscriptionManager
+import android.telephony.TelephonyManager
+import android.util.Log
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 data class SimSlotInfo(val slot: Int, val subId: Int, val carrier: String, val number: String)
 
@@ -238,15 +253,168 @@ class TelephonyHelper(private val context: Context) {
         return results
     }
 
-    fun sendSms(address: String, body: String, simSlot: Int): Result<Unit> = runCatching {
-        val subId = getActiveSims().firstOrNull { it.slot == simSlot }?.subId
-        val smsManager = getSmsManager(subId)
-        val parts = smsManager.divideMessage(body)
-        if (parts.size > 1) {
-            smsManager.sendMultipartTextMessage(address, null, parts, null, null)
-        } else {
-            smsManager.sendTextMessage(address, null, body, null, null)
+    suspend fun sendSmsSuspend(address: String, body: String, simSlot: Int): Result<Unit> {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
+            return Result.failure(IllegalStateException("مجوز SEND_SMS روی اندروید داده نشده است"))
         }
+        val cleanAddress = normalizeDialNumber(address)
+        if (cleanAddress.isBlank() || body.isBlank()) {
+            return Result.failure(IllegalArgumentException("شماره یا متن پیامک نامعتبر است"))
+        }
+
+        val activeSims = getActiveSims()
+        val chosenSubId = (activeSims.firstOrNull { it.slot == simSlot } ?: activeSims.firstOrNull())?.subId
+        val validSubId = chosenSubId?.takeIf { it != SubscriptionManager.INVALID_SUBSCRIPTION_ID }
+        val smsManager = getSmsManager(validSubId)
+        val parts = smsManager.divideMessage(body)
+        if (parts.isNullOrEmpty()) {
+            return Result.failure(IllegalStateException("متن پیامک قابل بخش‌بندی نیست"))
+        }
+
+        val token = UUID.randomUUID().toString()
+        val action = "com.simbridge.app.SMS_SENT.$token"
+        val remaining = AtomicInteger(parts.size)
+        val firstError = AtomicInteger(Activity.RESULT_OK)
+        val done = CompletableDeferred<Result<Unit>>()
+
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                val code = resultCode
+                if (code != Activity.RESULT_OK) {
+                    firstError.compareAndSet(Activity.RESULT_OK, code)
+                }
+                if (remaining.decrementAndGet() <= 0 && !done.isCompleted) {
+                    val errCode = firstError.get()
+                    if (errCode == Activity.RESULT_OK) {
+                        done.complete(Result.success(Unit))
+                    } else {
+                        done.complete(Result.failure(IllegalStateException(describeSmsError(errCode))))
+                    }
+                }
+            }
+        }
+
+        val filter = IntentFilter(action)
+        ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+
+        return try {
+            val sendRes = runCatching {
+                val sentIntents = ArrayList<PendingIntent>(parts.size)
+                for (idx in parts.indices) {
+                    val sentIntent = PendingIntent.getBroadcast(
+                        context,
+                        (token.hashCode() and 0x7FFFFF) + idx,
+                        Intent(action),
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                    sentIntents.add(sentIntent)
+                }
+                Log.i("SimBridgeSMS", "Sending SMS to $cleanAddress subId=$validSubId parts=${parts.size}")
+                if (parts.size > 1) {
+                    smsManager.sendMultipartTextMessage(cleanAddress, null, parts, sentIntents, null)
+                } else {
+                    smsManager.sendTextMessage(cleanAddress, null, body, sentIntents[0], null)
+                }
+            }
+            if (sendRes.isFailure) {
+                return Result.failure(sendRes.exceptionOrNull() ?: IllegalStateException("خطا در ارسال پیامک"))
+            }
+            withTimeoutOrNull(15_000L) { done.await() }
+                ?: Result.failure(IllegalStateException("پاسخی از مودم اندروید برای ارسال پیامک دریافت نشد"))
+        } finally {
+            runCatching { context.unregisterReceiver(receiver) }
+        }
+    }
+
+    fun makeCall(number: String, simSlot: Int): Result<Unit> {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
+            return Result.failure(IllegalStateException("مجوز CALL_PHONE روی اندروید داده نشده است"))
+        }
+        val cleanNumber = normalizeDialNumber(number)
+        if (cleanNumber.isBlank()) {
+            return Result.failure(IllegalArgumentException("شماره تلفن نامعتبر است"))
+        }
+
+        return runCatching {
+            val uri = Uri.fromParts("tel", cleanNumber, null)
+            val telecom = context.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+            val extras = Bundle()
+            if (telecom != null) {
+                val handle = findPhoneAccountForSlot(telecom, simSlot)
+                if (handle != null) {
+                    extras.putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, handle)
+                }
+                telecom.placeCall(uri, extras)
+                Log.i("SimBridgeCall", "TelecomManager.placeCall invoked for $cleanNumber slot=$simSlot handle=${handle?.id}")
+            } else {
+                val intent = Intent(Intent.ACTION_CALL, uri).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+            }
+        }.recoverCatching { err ->
+            Log.w("SimBridgeCall", "placeCall failed, trying ACTION_CALL fallback: ${err.message}")
+            val intent = Intent(Intent.ACTION_CALL, Uri.fromParts("tel", cleanNumber, null)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }
+    }
+
+    fun readCurrentCallState(): String? {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
+            return null
+        }
+        val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return null
+        val sims = getActiveSims()
+        val states = mutableListOf(tm.callState)
+        for (sim in sims) {
+            runCatching { states += tm.createForSubscriptionId(sim.subId).callState }
+        }
+        return when {
+            states.any { it == TelephonyManager.CALL_STATE_RINGING } -> "ringing"
+            states.any { it == TelephonyManager.CALL_STATE_OFFHOOK } -> "offhook"
+            else -> null
+        }
+    }
+
+    private fun findPhoneAccountForSlot(telecom: TelecomManager, simSlot: Int): PhoneAccountHandle? {
+        val accounts = runCatching { telecom.callCapablePhoneAccounts }.getOrDefault(emptyList())
+        if (accounts.isEmpty()) return null
+        val targetSubId = getActiveSims().firstOrNull { it.slot == simSlot }?.subId
+        if (targetSubId != null) {
+            accounts.firstOrNull { it.id.contains(targetSubId.toString()) }?.let { return it }
+        }
+        return accounts.getOrNull(simSlot) ?: accounts.firstOrNull()
+    }
+
+    private fun describeSmsError(code: Int): String = when (code) {
+        SmsManager.RESULT_ERROR_GENERIC_FAILURE -> "ارسال پیامک توسط سیستم یا اپراتور رد شد (GENERIC_FAILURE)"
+        SmsManager.RESULT_ERROR_RADIO_OFF -> "آنتن یا رادیو موبایل خاموش است"
+        SmsManager.RESULT_ERROR_NULL_PDU -> "خطای فرمت پیامک (NULL_PDU)"
+        SmsManager.RESULT_ERROR_NO_SERVICE -> "سرویس شبکه موبایل در دسترس نیست"
+        SmsManager.RESULT_ERROR_LIMIT_EXCEEDED -> "محدودیت ارسال پیامک در اندروید فعال شده است"
+        else -> "خطای ارسال پیامک (کد $code)"
+    }
+
+    fun normalizeDialNumber(input: String): String {
+        val sb = StringBuilder(input.length)
+        for (ch in input) {
+            when (ch) {
+                '۰', '٠' -> sb.append('0')
+                '۱', '١' -> sb.append('1')
+                '۲', '٢' -> sb.append('2')
+                '۳', '٣' -> sb.append('3')
+                '۴', '٤' -> sb.append('4')
+                '۵', '٥' -> sb.append('5')
+                '۶', '٦' -> sb.append('6')
+                '۷', '٧' -> sb.append('7')
+                '۸', '٨' -> sb.append('8')
+                '۹', '٩' -> sb.append('9')
+                in '0'..'9', '+', '*', '#' -> sb.append(ch)
+            }
+        }
+        return sb.toString()
     }
 
     fun rejectIncomingCall(): Boolean {
@@ -283,7 +451,7 @@ class TelephonyHelper(private val context: Context) {
     }
 
     private fun normalizeSuffix(phone: String): String {
-        val digits = phone.filter { it.isDigit() }
+        val digits = normalizeDialNumber(phone).filter { it.isDigit() }
         return if (digits.length > 10) digits.takeLast(10) else digits
     }
 }

@@ -41,6 +41,16 @@ struct MainTabView: View {
                     .tag(3)
             }
         }
+        .alert("خطا", isPresented: Binding(
+            get: { coordinator.lastActionError != nil },
+            set: { if !$0 { coordinator.lastActionError = nil } }
+        )) {
+            Button("باشه", role: .cancel) {
+                coordinator.lastActionError = nil
+            }
+        } message: {
+            Text(coordinator.lastActionError ?? "")
+        }
     }
 
     private func activeCallHeader(_ call: ActiveCallBanner) -> some View {

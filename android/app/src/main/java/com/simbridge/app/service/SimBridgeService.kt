@@ -1,5 +1,6 @@
 package com.simbridge.app.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,10 +8,17 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.database.ContentObserver
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.provider.CallLog
+import android.provider.Telephony
 import android.telephony.PhoneStateListener
 import android.telephony.TelephonyManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.simbridge.app.audio.WiFiAudioServer
@@ -20,6 +28,7 @@ import com.simbridge.app.telephony.TelephonyHelper
 import com.simbridge.app.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -105,10 +114,20 @@ class SimBridgeService : Service() {
     private lateinit var audioServer: WiFiAudioServer
     private var telephonyManager: TelephonyManager? = null
     @Suppress("DEPRECATION")
-    private var phoneStateListener: PhoneStateListener? = null
+    private val phoneStateListeners = mutableListOf<Pair<TelephonyManager, PhoneStateListener>>()
+    private var registeredListenerKey: String = ""
     private var lastCallStateSent: String? = null
     private var lastCallNumberSent: String? = null
     private var lastCallSentAtMs: Long = 0L
+    private var pendingCallEventJson: JSONObject? = null
+    private var pendingCallEventAtMs: Long = 0L
+
+    private var smsObserver: ContentObserver? = null
+    private var callLogObserver: ContentObserver? = null
+    private var smsSyncJob: Job? = null
+    private var callSyncJob: Job? = null
+    @Volatile
+    private var fullSyncRunning: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
@@ -119,6 +138,7 @@ class SimBridgeService : Service() {
             _state.value = _state.value.copy(lastEvent = msg)
         }
         registerLiveCallListener()
+        registerContentObservers()
         bleServer = BleGattServerManager(
             context = applicationContext,
             pskProvider = { pairingStore.getOrCreateIdentity().second },
@@ -139,6 +159,7 @@ class SimBridgeService : Service() {
                     scope.launch {
                         delay(150)
                         bleServer.sendEncryptedJson(telephony.buildStatusJson())
+                        flushPendingOrLiveCallState()
                     }
                 }
             },
@@ -151,6 +172,8 @@ class SimBridgeService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(NOTIF_ID, buildNotification())
+        registerLiveCallListener()
+        registerContentObservers()
         ensureBleRunning()
 
         when (intent?.action) {
@@ -207,10 +230,34 @@ class SimBridgeService : Service() {
 
     override fun onDestroy() {
         unregisterLiveCallListener()
+        unregisterContentObservers()
         audioServer.stopSession()
         bleServer.stop()
         scope.cancel()
         super.onDestroy()
+    }
+
+    private fun flushPendingOrLiveCallState() {
+        val now = System.currentTimeMillis()
+        val pending = pendingCallEventJson
+        if (pending != null && now - pendingCallEventAtMs < 30_000L) {
+            if (bleServer.sendEncryptedJson(pending)) {
+                pendingCallEventJson = null
+            }
+            return
+        }
+        val activeState = telephony.readCurrentCallState() ?: return
+        val fallbackNum = lastCallNumberSent?.takeIf { now - lastCallSentAtMs < 60_000L } ?: "Unknown"
+        val name = if (fallbackNum != "Unknown") telephony.resolveContactName(fallbackNum) else null
+        bleServer.sendEncryptedJson(
+            JSONObject()
+                .put("type", "call_event")
+                .put("state", activeState)
+                .put("number", fallbackNum)
+                .put("name", name ?: JSONObject.NULL)
+                .put("simSlot", 0)
+                .put("timestamp", now)
+        )
     }
 
     @Synchronized
@@ -226,7 +273,7 @@ class SimBridgeService : Service() {
         lastCallNumberSent = cleanNum
         lastCallSentAtMs = now
 
-        val name = telephony.resolveContactName(cleanNum)
+        val name = if (cleanNum != "Unknown") telephony.resolveContactName(cleanNum) else null
         val json = JSONObject()
             .put("type", "call_event")
             .put("state", ev)
@@ -234,7 +281,14 @@ class SimBridgeService : Service() {
             .put("name", name ?: JSONObject.NULL)
             .put("simSlot", 0)
             .put("timestamp", now)
-        bleServer.sendEncryptedJson(json)
+        val delivered = bleServer.sendEncryptedJson(json)
+        if (delivered) {
+            pendingCallEventJson = null
+        } else {
+            pendingCallEventJson = json
+            pendingCallEventAtMs = now
+        }
+        Log.i("SimBridgeCall", "emitCallEvent state=$ev num=$cleanNum delivered=$delivered")
         _state.value = _state.value.copy(lastEvent = "وضعیت تماس ($ev): ${name ?: cleanNum}")
 
         if (ev == "offhook") {
@@ -258,49 +312,130 @@ class SimBridgeService : Service() {
         } else if (ev == "idle" || ev == "missed") {
             audioServer.stopSession()
             bleServer.sendEncryptedJson(JSONObject().put("type", "audio_stopped"))
+            scheduleIncrementalCallLogSync(900L)
         }
     }
 
     @Suppress("DEPRECATION")
     private fun registerLiveCallListener() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
+            Log.w("SimBridgeCall", "READ_PHONE_STATE missing; deferring PhoneStateListener")
+            return
+        }
         runCatching {
             val tm = getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
             telephonyManager = tm
-            var prevState = TelephonyManager.CALL_STATE_IDLE
-            var prevNumber: String? = null
-            val listener = object : PhoneStateListener() {
-                override fun onCallStateChanged(state: Int, phoneNumber: String?) {
-                    if (!phoneNumber.isNullOrBlank()) {
-                        prevNumber = phoneNumber
-                    }
-                    val mapped = when {
-                        state == TelephonyManager.CALL_STATE_RINGING -> "ringing"
-                        state == TelephonyManager.CALL_STATE_OFFHOOK -> "offhook"
-                        prevState == TelephonyManager.CALL_STATE_RINGING && state == TelephonyManager.CALL_STATE_IDLE -> "missed"
-                        state == TelephonyManager.CALL_STATE_IDLE && prevState != TelephonyManager.CALL_STATE_IDLE -> "idle"
-                        else -> null
-                    }
-                    val numToUse = prevNumber ?: phoneNumber ?: "Unknown"
-                    if (state == TelephonyManager.CALL_STATE_IDLE) {
-                        prevNumber = null
-                    }
-                    prevState = state
-                    if (mapped != null) {
-                        emitCallEventDeduped(mapped, numToUse)
+            val sims = telephony.getActiveSims()
+            val key = sims.joinToString(",") { "${it.subId}" }.ifEmpty { "default" }
+            if (phoneStateListeners.isNotEmpty() && key == registeredListenerKey) return
+
+            unregisterLiveCallListener()
+            registeredListenerKey = key
+
+            val targets = if (sims.isEmpty()) {
+                listOf(tm)
+            } else {
+                listOf(tm) + sims.mapNotNull { sim -> runCatching { tm.createForSubscriptionId(sim.subId) }.getOrNull() }
+            }
+
+            targets.forEach { targetTm ->
+                var prevState = TelephonyManager.CALL_STATE_IDLE
+                var prevNumber: String? = null
+                val listener = object : PhoneStateListener() {
+                    override fun onCallStateChanged(state: Int, phoneNumber: String?) {
+                        if (!phoneNumber.isNullOrBlank()) {
+                            prevNumber = phoneNumber
+                        }
+                        val mapped = when {
+                            state == TelephonyManager.CALL_STATE_RINGING -> "ringing"
+                            state == TelephonyManager.CALL_STATE_OFFHOOK -> "offhook"
+                            prevState == TelephonyManager.CALL_STATE_RINGING && state == TelephonyManager.CALL_STATE_IDLE -> "missed"
+                            state == TelephonyManager.CALL_STATE_IDLE && prevState != TelephonyManager.CALL_STATE_IDLE -> "idle"
+                            else -> null
+                        }
+                        val numToUse = prevNumber ?: phoneNumber ?: "Unknown"
+                        if (state == TelephonyManager.CALL_STATE_IDLE) {
+                            prevNumber = null
+                        }
+                        prevState = state
+                        if (mapped != null) {
+                            emitCallEventDeduped(mapped, numToUse)
+                        }
                     }
                 }
+                targetTm.listen(listener, PhoneStateListener.LISTEN_CALL_STATE)
+                phoneStateListeners.add(targetTm to listener)
             }
-            phoneStateListener = listener
-            tm.listen(listener, PhoneStateListener.LISTEN_CALL_STATE)
+            Log.i("SimBridgeCall", "Registered ${phoneStateListeners.size} PhoneStateListener(s) [$key]")
+        }.onFailure {
+            Log.e("SimBridgeCall", "registerLiveCallListener error", it)
         }
     }
 
     @Suppress("DEPRECATION")
     private fun unregisterLiveCallListener() {
-        runCatching {
-            phoneStateListener?.let { telephonyManager?.listen(it, PhoneStateListener.LISTEN_NONE) }
+        phoneStateListeners.forEach { (tm, listener) ->
+            runCatching { tm.listen(listener, PhoneStateListener.LISTEN_NONE) }
         }
-        phoneStateListener = null
+        phoneStateListeners.clear()
+        registeredListenerKey = ""
+    }
+
+    private fun registerContentObservers() {
+        val mainHandler = Handler(Looper.getMainLooper())
+        if (smsObserver == null &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
+        ) {
+            val observer = object : ContentObserver(mainHandler) {
+                override fun onChange(selfChange: Boolean) {
+                    scheduleIncrementalSmsSync(500L)
+                }
+            }
+            runCatching {
+                contentResolver.registerContentObserver(Telephony.Sms.CONTENT_URI, true, observer)
+                smsObserver = observer
+            }
+        }
+        if (callLogObserver == null &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED
+        ) {
+            val observer = object : ContentObserver(mainHandler) {
+                override fun onChange(selfChange: Boolean) {
+                    scheduleIncrementalCallLogSync(800L)
+                }
+            }
+            runCatching {
+                contentResolver.registerContentObserver(CallLog.Calls.CONTENT_URI, true, observer)
+                callLogObserver = observer
+            }
+        }
+    }
+
+    private fun unregisterContentObservers() {
+        smsSyncJob?.cancel()
+        callSyncJob?.cancel()
+        smsObserver?.let { runCatching { contentResolver.unregisterContentObserver(it) } }
+        callLogObserver?.let { runCatching { contentResolver.unregisterContentObserver(it) } }
+        smsObserver = null
+        callLogObserver = null
+    }
+
+    private fun scheduleIncrementalSmsSync(delayMs: Long) {
+        smsSyncJob?.cancel()
+        smsSyncJob = scope.launch {
+            delay(delayMs)
+            if (!bleServer.isEncrypted || fullSyncRunning) return@launch
+            sendBatched("sms_history", telephony.readRecentSms(12), 15)
+        }
+    }
+
+    private fun scheduleIncrementalCallLogSync(delayMs: Long) {
+        callSyncJob?.cancel()
+        callSyncJob = scope.launch {
+            delay(delayMs)
+            if (!bleServer.isEncrypted || fullSyncRunning) return@launch
+            sendBatched("call_log_sync", telephony.readCallLogs(12), 15)
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -323,21 +458,31 @@ class SimBridgeService : Service() {
                 bleServer.sendEncryptedJson(telephony.buildStatusJson())
             }
             "sync_all" -> {
-                _state.value = _state.value.copy(lastEvent = "در حال همگام‌سازی پیامک، مخاطبین و تماس‌ها...")
-                updateNotification()
-                bleServer.sendEncryptedJson(telephony.buildStatusJson())
-                sendBatched("sms_history", telephony.readRecentSms(cmd.optInt("smsLimit", 80)), 15)
-                sendBatched("contacts_sync", telephony.readContacts(500), 25)
-                sendBatched("call_log_sync", telephony.readCallLogs(cmd.optInt("callLimit", 50)), 20)
-                _state.value = _state.value.copy(lastEvent = "همگام‌سازی کامل با آیفون انجام شد")
-                updateNotification()
+                fullSyncRunning = true
+                try {
+                    val smsLimit = cmd.optInt("smsLimit", 80)
+                    val callLimit = cmd.optInt("callLimit", 50)
+                    val includeContacts = cmd.optBoolean("includeContacts", true)
+                    _state.value = _state.value.copy(lastEvent = "در حال همگام‌سازی پیامک، تماس و مخاطبین...")
+                    updateNotification()
+                    bleServer.sendEncryptedJson(telephony.buildStatusJson())
+                    sendBatched("sms_history", telephony.readRecentSms(smsLimit), 25)
+                    sendBatched("call_log_sync", telephony.readCallLogs(callLimit), 25)
+                    if (includeContacts) {
+                        sendBatched("contacts_sync", telephony.readContacts(500), 45)
+                    }
+                    _state.value = _state.value.copy(lastEvent = "همگام‌سازی کامل با آیفون انجام شد")
+                    updateNotification()
+                } finally {
+                    fullSyncRunning = false
+                }
             }
             "send_sms" -> {
                 val reqId = cmd.optString("reqId")
                 val addr = cmd.optString("address")
                 val body = cmd.optString("body")
                 val slot = cmd.optInt("simSlot", 0)
-                val res = telephony.sendSms(addr, body, slot)
+                val res = telephony.sendSmsSuspend(addr, body, slot)
                 val ack = JSONObject()
                     .put("type", "sms_sent_ack")
                     .put("reqId", reqId)
@@ -345,13 +490,29 @@ class SimBridgeService : Service() {
                     .put("error", res.exceptionOrNull()?.localizedMessage ?: JSONObject.NULL)
                 bleServer.sendEncryptedJson(ack)
                 _state.value = _state.value.copy(
-                    lastEvent = if (res.isSuccess) "پیامک به $addr ارسال شد" else "خطا در ارسال پیامک"
+                    lastEvent = if (res.isSuccess) "پیامک به $addr ارسال شد" else (res.exceptionOrNull()?.localizedMessage ?: "خطا در ارسال پیامک")
+                )
+                if (res.isSuccess) {
+                    scheduleIncrementalSmsSync(800L)
+                }
+            }
+            "make_call" -> {
+                val number = cmd.optString("number")
+                val slot = cmd.optInt("simSlot", 0)
+                val res = telephony.makeCall(number, slot)
+                val ack = JSONObject()
+                    .put("type", "call_ack")
+                    .put("ok", res.isSuccess)
+                    .put("error", res.exceptionOrNull()?.localizedMessage ?: JSONObject.NULL)
+                bleServer.sendEncryptedJson(ack)
+                _state.value = _state.value.copy(
+                    lastEvent = if (res.isSuccess) "در حال شماره‌گیری $number از آیفون..." else (res.exceptionOrNull()?.localizedMessage ?: "خطا در شماره‌گیری")
                 )
             }
             "reject_call" -> {
                 val ok = telephony.rejectIncomingCall()
                 _state.value = _state.value.copy(
-                    lastEvent = if (ok) "تماس ورودی از روی آیفون رد شد" else "رد تماس پشتیبانی نشد"
+                    lastEvent = if (ok) "تماس از روی آیفون قطع/رد شد" else "رد تماس پشتیبانی نشد"
                 )
             }
             "answer_call" -> {
@@ -391,7 +552,7 @@ class SimBridgeService : Service() {
                     .put("items", arr)
                     .put("done", idx == chunks.lastIndex)
             )
-            delay(80)
+            delay(15)
         }
     }
 

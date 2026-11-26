@@ -18,6 +18,7 @@ class PhoneStateReceiver : BroadcastReceiver() {
         val stateStr = intent.getStringExtra(TelephonyManager.EXTRA_STATE) ?: return
         @Suppress("DEPRECATION")
         val incomingNumber = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER)
+        val prevNumber = activeNumber
         if (!incomingNumber.isNullOrBlank()) {
             activeNumber = incomingNumber
         }
@@ -31,9 +32,8 @@ class PhoneStateReceiver : BroadcastReceiver() {
         if (newState == lastState) {
             if (newState == TelephonyManager.CALL_STATE_RINGING &&
                 !incomingNumber.isNullOrBlank() &&
-                incomingNumber != activeNumber
+                incomingNumber != prevNumber
             ) {
-                activeNumber = incomingNumber
                 SimBridgeService.notifyCallEvent(context, "ringing", incomingNumber)
             }
             return

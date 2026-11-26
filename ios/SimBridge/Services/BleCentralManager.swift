@@ -46,6 +46,7 @@ public final class BleCentralManager: NSObject {
 
     private var txQueue: [Data] = []
     private var txInFlight = false
+    private var lastTxStart: Date?
     private(set) var negotiatedChunkPayloadSize: Int = 16
 
     public var onStateChanged: ((BleConnectionState) -> Void)?
@@ -208,6 +209,7 @@ public final class BleCentralManager: NSObject {
         reassembler.reset()
         txQueue.removeAll()
         txInFlight = false
+        lastTxStart = nil
     }
 
     private func initiateHandshake() {
@@ -242,6 +244,11 @@ public final class BleCentralManager: NSObject {
     }
 
     private func drainTxQueue() {
+        if txInFlight, let started = lastTxStart, Date().timeIntervalSince(started) > 3.0 {
+            emitLog("BLE TX watchdog reset stale write state.")
+            txInFlight = false
+            lastTxStart = nil
+        }
         guard !txInFlight,
               let peripheral = activePeripheral,
               peripheral.state == .connected,
@@ -253,6 +260,7 @@ public final class BleCentralManager: NSObject {
         let frame = txQueue.removeFirst()
         if rxChar.properties.contains(.write) {
             txInFlight = true
+            lastTxStart = Date()
             peripheral.writeValue(frame, for: rxChar, type: .withResponse)
         } else {
             peripheral.writeValue(frame, for: rxChar, type: .withoutResponse)

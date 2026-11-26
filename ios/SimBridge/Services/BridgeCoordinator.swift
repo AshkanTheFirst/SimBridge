@@ -43,6 +43,7 @@ public final class BridgeCoordinator: ObservableObject {
     @Published public private(set) var logs: [String] = []
     @Published public private(set) var isSyncing: Bool = false
     @Published public private(set) var lastSmsAck: SmsSentAck?
+    @Published public var lastActionError: String?
     @Published public var pairingError: String?
     @Published public private(set) var notificationStatus: UNAuthorizationStatus = .notDetermined
     @Published public private(set) var unreadMessageIds: Set<String> = []
@@ -61,6 +62,7 @@ public final class BridgeCoordinator: ObservableObject {
     private var isAudioSessionActive = false
     private var usingDirectAudioSession = false
     private var answeredViaCallKit = false
+    private var awaitingFullSyncContacts = false
 
     private var pendingSmsDrafts: [String: SmsMessageItem] = [:]
     private var incomingSmsBuffer: [SmsMessageItem] = []
@@ -242,47 +244,103 @@ public final class BridgeCoordinator: ObservableObject {
         bleManager.sendEncryptedJson(data)
     }
 
-    public func syncAll(smsLimit: Int = 80, callLimit: Int = 50) {
+    public func syncAll(smsLimit: Int = 60, callLimit: Int = 40, includeContacts: Bool = true) {
         guard connectionState.isEncrypted else { return }
         isSyncing = true
+        awaitingFullSyncContacts = includeContacts
         incomingSmsBuffer.removeAll()
         incomingContactsBuffer.removeAll()
         incomingCallLogBuffer.removeAll()
-        guard let data = try? OutgoingBridgeCommand.syncAll(smsLimit: smsLimit, callLimit: callLimit) else {
+        guard let data = try? OutgoingBridgeCommand.syncAll(
+            smsLimit: smsLimit,
+            callLimit: callLimit,
+            includeContacts: includeContacts
+        ) else {
             isSyncing = false
+            awaitingFullSyncContacts = false
             return
         }
         bleManager.sendEncryptedJson(data)
-        appendLog("Requested full sync from Android...")
+        appendLog(includeContacts ? "Requested full sync from Android..." : "Requested fast SMS & call sync from Android...")
     }
 
     public func sendSms(to address: String, body: String, simSlot: Int) {
-        let trimmedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAddress = normalizeDialNumber(address)
         let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedAddress.isEmpty, !trimmedBody.isEmpty else { return }
+        guard !cleanAddress.isEmpty, !trimmedBody.isEmpty else {
+            lastActionError = "شماره گیرنده یا متن پیامک نامعتبر است."
+            return
+        }
+        guard connectionState.isEncrypted else {
+            lastActionError = "اتصال بلوتوث با گوشی اندروید برقرار نیست."
+            appendLog("SMS blocked: Android not connected.")
+            return
+        }
 
+        let resolvedSlot = resolveValidSimSlot(simSlot)
         let reqId = UUID().uuidString
         let draft = SmsMessageItem(
             id: reqId,
-            address: trimmedAddress,
+            address: cleanAddress,
             body: trimmedBody,
             timestamp: Int64(Date().timeIntervalSince1970 * 1000),
             isOutgoing: true,
-            simSlot: simSlot,
-            contactName: resolveContactName(for: trimmedAddress)
+            simSlot: resolvedSlot,
+            contactName: resolveContactName(for: cleanAddress)
         )
         pendingSmsDrafts[reqId] = draft
         messages.append(draft)
 
         if let data = try? OutgoingBridgeCommand.sendSms(
             reqId: reqId,
-            address: trimmedAddress,
+            address: cleanAddress,
             body: trimmedBody,
-            simSlot: simSlot
+            simSlot: resolvedSlot
         ) {
             bleManager.sendEncryptedJson(data)
-            appendLog("Sending SMS to \(trimmedAddress) via SIM \(simSlot + 1)...")
+            appendLog("Sending SMS to \(cleanAddress) via SIM \(resolvedSlot + 1)...")
         }
+    }
+
+    public func makeCall(to number: String, simSlot: Int? = nil) {
+        let cleanNumber = normalizeDialNumber(number)
+        guard !cleanNumber.isEmpty else {
+            lastActionError = "شماره تماس نامعتبر است."
+            return
+        }
+        guard connectionState.isEncrypted else {
+            lastActionError = "اتصال بلوتوث با گوشی اندروید برقرار نیست."
+            appendLog("Call blocked: Android not connected.")
+            return
+        }
+        let resolvedSlot = resolveValidSimSlot(simSlot ?? 0)
+        guard let data = try? OutgoingBridgeCommand.makeCall(number: cleanNumber, simSlot: resolvedSlot) else { return }
+        bleManager.sendEncryptedJson(data)
+        activeCallBanner = ActiveCallBanner(
+            number: cleanNumber,
+            name: resolveContactName(for: cleanNumber),
+            state: "offhook"
+        )
+        appendLog("Dialing \(cleanNumber) on Android via SIM \(resolvedSlot + 1)...")
+    }
+
+    private func resolveValidSimSlot(_ requested: Int) -> Int {
+        guard let sims = bridgeStatus?.sims, !sims.isEmpty else { return requested }
+        if sims.contains(where: { $0.slot == requested }) {
+            return requested
+        }
+        return sims.first?.slot ?? requested
+    }
+
+    private func normalizeDialNumber(_ input: String) -> String {
+        let normalized = OTPExtractor.normalizeDigits(input)
+        var out = ""
+        for ch in normalized {
+            if ch.isASCII && (ch.isNumber || ch == "+" || ch == "*" || ch == "#") {
+                out.append(ch)
+            }
+        }
+        return out
     }
 
     public func answerIncomingCall() {
@@ -355,7 +413,7 @@ public final class BridgeCoordinator: ObservableObject {
                 self.connectionState = state
                 self.refreshLiveActivityIfRunning()
                 if state == .encrypted {
-                    self.syncAll()
+                    self.syncAll(smsLimit: 50, callLimit: 30, includeContacts: self.contacts.isEmpty)
                     Task { @MainActor [weak self] in
                         try? await Task.sleep(nanoseconds: 1_500_000_000)
                         self?.probeAndroidAudio()
@@ -528,6 +586,10 @@ public final class BridgeCoordinator: ObservableObject {
             if done {
                 contacts = incomingContactsBuffer
                 incomingContactsBuffer.removeAll()
+                if awaitingFullSyncContacts {
+                    awaitingFullSyncContacts = false
+                    isSyncing = false
+                }
                 persistCache()
                 appendLog("Synced \(contacts.count) contacts.")
             }
@@ -535,9 +597,11 @@ public final class BridgeCoordinator: ObservableObject {
         case .callLogSync(let items, let done):
             incomingCallLogBuffer.append(contentsOf: items)
             if done {
-                callLogs = incomingCallLogBuffer
+                mergeSyncedCallLogs(incomingCallLogBuffer)
                 incomingCallLogBuffer.removeAll()
-                isSyncing = false
+                if !awaitingFullSyncContacts {
+                    isSyncing = false
+                }
                 persistCache()
                 appendLog("Synced \(callLogs.count) call log entries.")
             }
@@ -579,12 +643,26 @@ public final class BridgeCoordinator: ObservableObject {
             if !ack.ok {
                 messages.removeAll { $0.id == ack.reqId }
                 persistCache()
-                appendLog("SMS send failed: \(ack.error ?? "unknown error")")
+                let errText = ack.error ?? "ارسال پیامک ناموفق بود."
+                lastActionError = errText
+                appendLog("SMS send failed: \(errText)")
             } else {
                 persistCache()
                 appendLog("SMS sent successfully.")
             }
             pendingSmsDrafts.removeValue(forKey: ack.reqId)
+
+        case .callAck(let ack):
+            if !ack.ok {
+                if activeCallBanner?.state == "offhook" {
+                    activeCallBanner = nil
+                }
+                let errText = ack.error ?? "برقراری تماس از طریق اندروید ناموفق بود."
+                lastActionError = errText
+                appendLog("Make call failed: \(errText)")
+            } else {
+                appendLog("Android call initiated.")
+            }
 
         case .audioReady(let info):
             pendingAudioReady = info
@@ -689,6 +767,13 @@ public final class BridgeCoordinator: ObservableObject {
         for item in messages { byId[item.id] = item }
         for item in synced { byId[item.id] = item }
         messages = byId.values.sorted { $0.timestamp < $1.timestamp }
+    }
+
+    private func mergeSyncedCallLogs(_ synced: [CallLogItem]) {
+        var byId: [String: CallLogItem] = [:]
+        for item in callLogs { byId[item.id] = item }
+        for item in synced { byId[item.id] = item }
+        callLogs = Array(byId.values.sorted { $0.timestamp > $1.timestamp }.prefix(80))
     }
 
     private func resolveContactName(for phone: String) -> String? {

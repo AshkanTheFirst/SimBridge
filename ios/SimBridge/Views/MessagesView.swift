@@ -196,6 +196,11 @@ struct ConversationDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             coordinator.markThreadRead(thread)
+            if let sims = coordinator.bridgeStatus?.sims,
+               !sims.isEmpty,
+               !sims.contains(where: { $0.slot == selectedSlot }) {
+                selectedSlot = sims[0].slot
+            }
         }
     }
 
@@ -261,6 +266,13 @@ struct ComposeSmsSheet: View {
                 }
             }
             .navigationTitle("پیامک جدید")
+            .onAppear {
+                if let sims = coordinator.bridgeStatus?.sims,
+                   !sims.isEmpty,
+                   !sims.contains(where: { $0.slot == simSlot }) {
+                    simSlot = sims[0].slot
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("بستن") { dismiss() }

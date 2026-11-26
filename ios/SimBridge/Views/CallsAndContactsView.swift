@@ -6,6 +6,9 @@ struct CallsAndContactsView: View {
 
     @State private var segment = 0
     @State private var searchText = ""
+    @State private var showDialer = false
+    @State private var dialNumber = ""
+    @State private var dialSimSlot = 0
 
     private var filteredContacts: [ContactItem] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -33,6 +36,19 @@ struct CallsAndContactsView: View {
                 }
             }
             .navigationTitle(segment == 0 ? "گزارش تماس‌ها" : "مخاطبین")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        dialSimSlot = coordinator.bridgeStatus?.sims.first?.slot ?? 0
+                        showDialer = true
+                    } label: {
+                        Label("شماره‌گیر", systemImage: "phone.badge.plus")
+                    }
+                }
+            }
+            .sheet(isPresented: $showDialer) {
+                DialerSheet(initialNumber: dialNumber, initialSlot: dialSimSlot)
+            }
         }
     }
 
@@ -63,10 +79,24 @@ struct CallsAndContactsView: View {
                     }
                     .swipeActions {
                         if !item.number.isEmpty {
+                            Button("تماس") {
+                                dialNumber = item.number
+                                dialSimSlot = coordinator.bridgeStatus?.sims.first?.slot ?? 0
+                                showDialer = true
+                            }
+                            .tint(.green)
+
                             Button("پیامک") {
                                 onSendSmsToNumber(item.number)
                             }
                             .tint(.blue)
+                        }
+                    }
+                    .onTapGesture {
+                        if !item.number.isEmpty {
+                            dialNumber = item.number
+                            dialSimSlot = coordinator.bridgeStatus?.sims.first?.slot ?? 0
+                            showDialer = true
                         }
                     }
                 }
@@ -84,11 +114,20 @@ struct CallsAndContactsView: View {
                         Text(contact.name)
                             .font(.headline)
                         ForEach(contact.phones, id: \.self) { phone in
-                            HStack {
+                            HStack(spacing: 14) {
                                 Text(phone)
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
                                 Spacer()
+                                Button {
+                                    dialNumber = phone
+                                    dialSimSlot = coordinator.bridgeStatus?.sims.first?.slot ?? 0
+                                    showDialer = true
+                                } label: {
+                                    Image(systemName: "phone.fill")
+                                        .foregroundStyle(.green)
+                                }
+                                .buttonStyle(.borderless)
                                 Button {
                                     onSendSmsToNumber(phone)
                                 } label: {
@@ -137,6 +176,58 @@ private struct ContentPlaceholder: View {
             Text(text)
                 .foregroundStyle(.secondary)
             Spacer()
+        }
+    }
+}
+
+private struct DialerSheet: View {
+    @EnvironmentObject private var coordinator: BridgeCoordinator
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var number: String
+    @State private var simSlot: Int
+
+    init(initialNumber: String, initialSlot: Int) {
+        _number = State(initialValue: initialNumber)
+        _simSlot = State(initialValue: initialSlot)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("شماره تلفن") {
+                    TextField("مثلاً 09123456789", text: $number)
+                        .keyboardType(.phonePad)
+                }
+                if let sims = coordinator.bridgeStatus?.sims, !sims.isEmpty {
+                    Section("انتخاب سیم‌کارت هواوی") {
+                        Picker("سیم‌کارت", selection: $simSlot) {
+                            ForEach(sims) { sim in
+                                Text(sim.displayTitle).tag(sim.slot)
+                            }
+                        }
+                    }
+                }
+                Section {
+                    Button {
+                        coordinator.makeCall(to: number, simSlot: simSlot)
+                        dismiss()
+                    } label: {
+                        Label("برقراری تماس با خط هواوی", systemImage: "phone.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .disabled(
+                        number.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                        !coordinator.connectionState.isEncrypted
+                    )
+                }
+            }
+            .navigationTitle("تماس از طریق اندروید")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("بستن") { dismiss() }
+                }
+            }
         }
     }
 }

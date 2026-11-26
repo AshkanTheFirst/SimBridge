@@ -129,6 +129,11 @@ public struct SmsSentAck: Codable, Equatable {
     public let error: String?
 }
 
+public struct CallCommandAck: Codable, Equatable {
+    public let ok: Bool
+    public let error: String?
+}
+
 public struct AudioReadyInfo: Codable, Equatable {
     public let host: String
     public let port: Int
@@ -152,6 +157,7 @@ public enum IncomingBridgeMessage: Equatable {
     case callLogSync(items: [CallLogItem], done: Bool)
     case callEvent(CallEvent)
     case smsSentAck(SmsSentAck)
+    case callAck(CallCommandAck)
     case audioReady(AudioReadyInfo)
     case audioStopped
     case audioCapabilities(AudioCapabilitiesInfo)
@@ -197,6 +203,8 @@ public enum IncomingBridgeMessage: Equatable {
             return .callEvent(try decoder.decode(CallEvent.self, from: data))
         case "sms_sent_ack":
             return .smsSentAck(try decoder.decode(SmsSentAck.self, from: data))
+        case "call_ack":
+            return .callAck(try decoder.decode(CallCommandAck.self, from: data))
         case "audio_ready":
             return .audioReady(try decoder.decode(AudioReadyInfo.self, from: data))
         case "audio_stopped":
@@ -214,11 +222,12 @@ public enum OutgoingBridgeCommand {
         try JSONSerialization.data(withJSONObject: ["type": "ping"])
     }
 
-    public static func syncAll(smsLimit: Int = 80, callLimit: Int = 50) throws -> Data {
+    public static func syncAll(smsLimit: Int = 80, callLimit: Int = 50, includeContacts: Bool = true) throws -> Data {
         try JSONSerialization.data(withJSONObject: [
             "type": "sync_all",
             "smsLimit": smsLimit,
-            "callLimit": callLimit
+            "callLimit": callLimit,
+            "includeContacts": includeContacts
         ])
     }
 
@@ -228,6 +237,14 @@ public enum OutgoingBridgeCommand {
             "reqId": reqId,
             "address": address,
             "body": body,
+            "simSlot": simSlot
+        ])
+    }
+
+    public static func makeCall(number: String, simSlot: Int) throws -> Data {
+        try JSONSerialization.data(withJSONObject: [
+            "type": "make_call",
+            "number": number,
             "simSlot": simSlot
         ])
     }

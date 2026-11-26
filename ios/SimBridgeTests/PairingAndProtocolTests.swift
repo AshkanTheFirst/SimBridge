@@ -60,6 +60,26 @@ final class PairingAndProtocolTests: XCTestCase {
         } else {
             XCTFail("Expected .smsSentAck")
         }
+
+        let callAckJson = #"""
+        {"type":"call_ack","ok":false,"error":"Missing CALL_PHONE"}
+        """#.data(using: .utf8)!
+        if case .callAck(let ack) = try IncomingBridgeMessage.decode(from: callAckJson) {
+            XCTAssertFalse(ack.ok)
+            XCTAssertEqual(ack.error, "Missing CALL_PHONE")
+        } else {
+            XCTFail("Expected .callAck")
+        }
+
+        let dialCmd = try OutgoingBridgeCommand.makeCall(number: "09123456789", simSlot: 1)
+        let dialObj = try XCTUnwrap(JSONSerialization.jsonObject(with: dialCmd) as? [String: Any])
+        XCTAssertEqual(dialObj["type"] as? String, "make_call")
+        XCTAssertEqual(dialObj["number"] as? String, "09123456789")
+        XCTAssertEqual(dialObj["simSlot"] as? Int, 1)
+
+        let syncCmd = try OutgoingBridgeCommand.syncAll(smsLimit: 50, callLimit: 30, includeContacts: false)
+        let syncObj = try XCTUnwrap(JSONSerialization.jsonObject(with: syncCmd) as? [String: Any])
+        XCTAssertEqual(syncObj["includeContacts"] as? Bool, false)
     }
 
     func testOtpExtractionPersianAndEnglish() {
