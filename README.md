@@ -1,5 +1,9 @@
 # SimBridge — Android SIM to iPhone BLE Bridge
 
+![Status: In Development](https://img.shields.io/badge/status-in%20development-orange)
+
+> **Work in Progress:** This project is currently in active development. Features, wire protocol details, and setup steps may change.
+
 SimBridge bridges SMS, Contacts, Call Logs, and incoming call alerts from an Android phone to an iPhone over **end-to-end encrypted Bluetooth Low Energy (BLE)** with native iOS **CallKit** integration.
 
 ## Components
